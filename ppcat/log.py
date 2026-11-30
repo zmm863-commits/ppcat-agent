@@ -254,7 +254,14 @@ def read_events(path: Path) -> list[Event]:
                 #    silently lose history, so it must surface.
                 if _tail_is_truncated(path) and lineno == total_lines:
                     break
-                raise LogError(f"{path}:{lineno}: corrupt event: {exc}") from exc
+                raise LogError(
+                    f"{path}:{lineno}: corrupt event ({exc.msg}).\n"
+                    f"  This line was fully written (it ends with a newline), so the file was "
+                    f"not truncated mid-append -- the content itself is damaged.\n"
+                    f"  Fix: inspect line {lineno}, then either repair it or delete it. "
+                    f"Other sessions are unaffected; `ppcat report` will list this one as "
+                    f"unreadable instead of failing."
+                ) from exc
             try:
                 events.append(Event.from_dict(raw))
             except ValueError:
