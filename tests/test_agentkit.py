@@ -2733,6 +2733,60 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11t. the README's numbers must be true --------------------------------
+
+
+class TestDocumentedNumbers(unittest.TestCase):
+    """A project whose selling point is "every claim is verifiable" cannot let
+    the README drift. These numbers were wrong twice in two days -- first as
+    "about 2,000 lines" when the kernel was 1,421, then stale after every
+    change. The fix is not to retype them, it is to make drift fail CI.
+    """
+
+    def test_kernel_line_count_in_readme_matches_the_code(self) -> None:
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        kernel_files = ("events.py", "log.py", "loop.py", "budget.py")
+        actual = sum(
+            len((root / "ppcat" / name).read_text(encoding="utf-8").splitlines())
+            for name in kernel_files
+        )
+        match = re.search(r"内核四文件[^\n]*?([\d,]+)\s*行", readme)
+        self.assertIsNotNone(match, "README no longer states the kernel line count")
+        stated = int(match.group(1).replace(",", ""))
+        self.assertEqual(
+            stated, actual,
+            f"README says {stated:,} kernel lines, the code has {actual:,}",
+        )
+
+    def test_test_count_in_readme_matches_the_suite(self) -> None:
+        """Count test methods statically.
+
+        Running the suite inside a test would recurse: the child run reaches this
+        same test and spawns another child. Counting `def test_` in the file is
+        fast, side-effect free, and matches what `unittest` reports.
+        """
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        source = (root / "tests" / "test_agentkit.py").read_text(encoding="utf-8")
+
+        match = re.search(r"CI 会自动跑\W*?：?\s*([\d]+) 个测试", readme)
+        self.assertIsNotNone(match, "README no longer states the test count")
+        stated = int(match.group(1))
+
+        actual = len(re.findall(r"^\s+def test_", source, re.M))
+        self.assertEqual(
+            stated, actual,
+            f"README says {stated} tests, the file defines {actual}",
+        )
+
+
 # --- 11s. one writer per session -------------------------------------------
 
 
