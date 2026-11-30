@@ -87,11 +87,19 @@ def main() -> int:
             blob = path.read_bytes()
             zf.writestr(arcname, blob)
             records.append((arcname, digest(blob), str(len(blob))))
-        license_blob = (ROOT / "LICENSE").read_bytes() if (ROOT / "LICENSE").is_file() else b""
-        if license_blob:
-            arcname = f"{dist_info}/licenses/LICENSE"
-            zf.writestr(arcname, license_blob)
-            records.append((arcname, digest(license_blob), str(len(license_blob))))
+        # Ship every licence the package contains, not just the kernel's: the
+        # agentlog spec under protocol/ is Apache-2.0 and travels in the sdist.
+        licence_files = [
+            (ROOT / "LICENSE", f"{dist_info}/licenses/LICENSE"),
+            (ROOT / "protocol" / "LICENSE", f"{dist_info}/licenses/LICENSE.agentlog"),
+            (ROOT / "protocol" / "NOTICE", f"{dist_info}/licenses/NOTICE.agentlog"),
+        ]
+        for source, arcname in licence_files:
+            if not source.is_file():
+                continue
+            blob = source.read_bytes()
+            zf.writestr(arcname, blob)
+            records.append((arcname, digest(blob), str(len(blob))))
         for arcname, text in [
             (f"{dist_info}/METADATA", metadata),
             (f"{dist_info}/WHEEL", wheel_meta),

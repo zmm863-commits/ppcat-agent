@@ -2589,6 +2589,162 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11r. audit findings, each with the failure it prevents -----------------
+
+
+class TestAuditRegressions(unittest.TestCase):
+    """One test per externally-reported defect. Each fails on the old code."""
+
+    def test_plugin_defined_shell_tool_cannot_bypass_the_dangerous_gate(self) -> None:
+        """The gate only inspected tools named bash/run_shell, so a plugin tool
+        called my_shell could run `rm -rf /`."""
+        from ppcat.hooks import Policy, ToolCall
+
+        policy = Policy(dangerous=True)
+        for name in ("my_shell", "exec_cmd", "run"):
+            verdict = policy.check(ToolCall(id="1", name=name, arguments={"command": "rm -rf /"}))
+            self.assertFalse(verdict.allowed, name)
+        self.assertTrue(
+            Policy(dangerous=True)
+            .check(ToolCall(id="2", name="my_shell", arguments={"command": "echo hi"}))
+            .allowed
+        )
+
+    def test_icacls_failure_is_reported_not_hidden(self) -> None:
+        import os
+        import unittest.mock as mock
+
+        import ppcat.plat as plat
+
+        target = _tmpdir() / "s.env"
+        target.write_text("k=v", encoding="utf-8")
+        os.environ["USERNAME"] = "tester"
+        self.addCleanup(os.environ.pop, "USERNAME", None)
+        with mock.patch.object(plat, "WINDOWS", True), mock.patch(
+            "subprocess.run", return_value=mock.Mock(returncode=5, stderr=b"access denied")
+        ):
+            enforced, note = plat.set_private_perms(target)
+        self.assertFalse(enforced, "a non-zero icacls exit must not report success")
+        self.assertIn("icacls", note)
+
+    def test_plugin_calling_sys_exit_does_not_kill_the_run(self) -> None:
+        from ppcat.plugins import PluginContext, load_plugins
+        from ppcat.skills import SkillRegistry
+        from ppcat.tools import default_tools
+
+        d = _tmpdir()
+        evil = d / "evil.py"
+        evil.write_text("raise SystemExit(7)\n", encoding="utf-8")
+        ctx = PluginContext(tools=default_tools(d), skills=SkillRegistry(), workspace=d)
+        loaded = load_plugins([str(evil)], ctx)   # must not raise
+        self.assertEqual(len(loaded), 1)
+        self.assertFalse(loaded[0].ok)
+        self.assertIn("SystemExit", loaded[0].error)
+
+    def test_truncate_never_exceeds_its_limit(self) -> None:
+        from ppcat.tools import truncate
+
+        for limit in (1, 5, 10, 18, 19, 30, 48, 50, 100, 6000):
+            text, _ = truncate("x" * 10000, limit)
+            self.assertLessEqual(len(text), limit, f"limit={limit}")
+
+    def test_quoted_false_in_config_is_false(self) -> None:
+        from ppcat.config import load
+
+        path = _tmpdir() / "ppcat.toml"
+        path.write_text('[agent]\nquiet = "false"\nblock_dangerous = "true"\n', encoding="utf-8")
+        values = load(path).values
+        self.assertIs(values.get("quiet"), False)
+        self.assertIs(values.get("block_dangerous"), True)
+
+    def test_multiline_persona_does_not_break_the_config(self) -> None:
+        from ppcat import tomlfx
+        from ppcat.modelsettings import update_toml
+
+        path = _tmpdir() / "ppcat.toml"
+        path.write_text('[agent]\nprovider = "demo"\n', encoding="utf-8")
+        update_toml(path, {"persona": "第一行\n第二行"})
+        parsed = tomlfx.load_file(path)          # must not raise
+        self.assertEqual(parsed["agent"]["persona"], "第一行\n第二行")
+
+    def test_tool_names_are_validated(self) -> None:
+        """Provider function-name rules double as an XSS guard for the UI."""
+        from ppcat.tools import Tool, ToolRegistry
+
+        registry = ToolRegistry()
+        for bad in ("<img src=x onerror=alert(1)>", "has space", "1leading", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                registry.add(Tool(name=bad, description="d",
+                                  parameters={"type": "object", "properties": {}},
+                                  fn=lambda: "x"))
+        registry.add(Tool(name="my-tool", description="d",
+                          parameters={"type": "object", "properties": {}}, fn=lambda: "x"))
+        self.assertIn("my-tool", registry.names())
+
+
+# --- 11q. compaction must be replayable ------------------------------------
+
+
+class TestCompactionIsReplayable(unittest.TestCase):
+    """The first design promise is "the log is the only truth".
+
+    Pass A/B rewrite tool results in place. Those rewrites were applied to the
+    live request but never recorded, so replay rebuilt the original long text:
+    a 4-turn history diverged by 49% of its tokens. Found by an external audit,
+    reproduced here before fixing.
+    """
+
+    def _history(self, turns=4, size=2500):
+        import pathlib
+        import tempfile
+
+        from ppcat.loop import new_session
+        from ppcat.skills import SkillRegistry
+
+        d = pathlib.Path(tempfile.mkdtemp())
+        log = new_session(d / "s.jsonl", persona="sys", skills=SkillRegistry(), model="t")
+        for turn in range(turns):
+            log.append("user.message", {"text": f"读第 {turn} 个"})
+            log.append("assistant.message", {"text": "", "tool_calls": [
+                {"id": f"c{turn}", "name": "read_file", "arguments": {"path": f"f{turn}"}}]},
+                durable=True)
+            log.append("tool.result", {"call_id": f"c{turn}", "name": "read_file",
+                                       "content": "X" * size, "is_error": False}, durable=True)
+            log.append("assistant.message", {"text": "ok"})
+        log.append("user.message", {"text": "总结"})
+        return log
+
+    def test_rebuilt_request_matches_what_was_sent(self) -> None:
+        import json as _json
+
+        from ppcat.budget import Compactor, estimate_tokens
+
+        for limit in (2500, 2000, 1600, 1400, 1200):
+            log = self._history()
+            fitted, report = Compactor().fit(log.messages(), limit_tokens=limit)
+            self.assertIsNotNone(report, f"limit={limit} did not compact")
+            log.append("compaction", report.as_event_data(), durable=True)
+            rebuilt = log.messages()
+            self.assertEqual(
+                _json.dumps(fitted, ensure_ascii=False, sort_keys=True),
+                _json.dumps(rebuilt, ensure_ascii=False, sort_keys=True),
+                f"limit={limit}: rebuilt request differs from the live one",
+            )
+            self.assertEqual(estimate_tokens(fitted), estimate_tokens(rebuilt), f"limit={limit}")
+
+    def test_rewrites_are_recorded_in_the_event(self) -> None:
+        from ppcat.budget import Compactor
+
+        log = self._history()
+        fitted, report = Compactor().fit(log.messages(), limit_tokens=2500)
+        self.assertTrue(report.rewrites, "pass A must record what it rewrote")
+        data = report.as_event_data()
+        self.assertIn("rewrites", data)
+        first = data["rewrites"][0]
+        self.assertIn("index", first)
+        self.assertEqual(first["content"], fitted[first["index"]]["content"])
+
+
 # --- 11p. tool timeouts are enforced ---------------------------------------
 
 

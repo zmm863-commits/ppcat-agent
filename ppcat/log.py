@@ -182,6 +182,17 @@ class SessionLog:
         for event in events:
             if event.kind != COMPACTION:
                 continue
+            # Rewrites first, then the drop: that is the order Compactor.fit()
+            # applied them, and the indices are relative to the list as it stood
+            # at that moment.
+            for rewrite in event.data.get("rewrites") or []:
+                try:
+                    index = int(rewrite["index"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if 0 <= index < len(messages):
+                    messages[index] = dict(messages[index])
+                    messages[index]["content"] = rewrite.get("content")
             covered = int(event.data.get("covered_prefix") or 0)
             if covered <= 0:
                 continue

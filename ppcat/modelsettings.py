@@ -224,7 +224,17 @@ def update_toml(path: Path, values: dict[str, Any], section: str = "agent") -> N
             return "true" if value else "false"
         if isinstance(value, (int, float)):
             return str(value)
-        escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+        # Newlines must become escapes. A literal newline inside a basic string
+        # produces a file that cannot be parsed, and the settings page is
+        # exactly where a multi-line persona comes from.
+        escaped = (
+            str(value)
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        )
         return f'"{escaped}"'
 
     header = f"[{section}]"

@@ -61,7 +61,13 @@ utf-8 → utf-8-sig → 系统首选编码 → cp1252，最后用 `errors="repla
 | 项 | 影响 | 说明 |
 |---|---|---|
 | 同一会话被两个进程同时写 | 会互相破坏 | 需要跨平台文件锁（`msvcrt.locking` / `fcntl.flock`） |
-| `ppcat.toml` 非原子写 | 写一半断电会截断 | 应改为临时文件 + `os.replace` |
 | Windows 上的路径长度上限 | 深层目录可能失败 | 需要 `\\\\?\\` 前缀 |
 
 这三条在 Linux/macOS 上不是问题，在 Windows 上是真实风险。
+
+## 已修（曾是"已知未处理"）
+
+| 项 | 修法 |
+|---|---|
+| `ppcat.toml` 非原子写 | `modelsettings.atomic_write_text()`：同目录唯一临时文件 + fsync + `os.replace` |
+| Windows 上 0600 谎报成功 | `set_private_perms()` 检查 `icacls` 返回码，非 0 时明确上报失败 |

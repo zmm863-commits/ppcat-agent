@@ -110,6 +110,15 @@ class CompactionReport:
     covered_prefix: int = 0
     # The slice of the budget compaction cannot touch (tool schemas + frame).
     fixed_tokens: int = 0
+    # Pass A/B rewrite message contents in place. Without recording them, a
+    # replay rebuilds the ORIGINAL long text and the request no longer matches
+    # what was actually sent -- measured 49% more tokens on a 4-turn history.
+    # Each entry is {"index": i, "content": "<exact replacement>"}.
+    rewrites: list[dict[str, Any]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.rewrites is None:
+            self.rewrites = []
 
     def summary_message(self) -> dict[str, Any] | None:
         if not self.summary:
@@ -128,6 +137,7 @@ class CompactionReport:
             "covered_prefix": self.covered_prefix,
             "summary_message": self.summary_message(),
             "fixed_tokens": self.fixed_tokens,
+            "rewrites": self.rewrites or [],
         }
 
 
@@ -193,16 +203,22 @@ class Compactor:
         shrinkable = tool_positions[
             : max(0, len(tool_positions) - self.keep_recent_tool_results)
         ]
+        rewrites: list[dict[str, Any]] = []
         changed = 0
         for i in shrinkable:
             content = working[i].get("content")
             if isinstance(content, str) and len(content) > SHRINK_TO:
-                working[i]["content"] = _head_tail(content, SHRINK_TO)
+                replacement = _head_tail(content, SHRINK_TO)
+                working[i]["content"] = replacement
+                rewrites.append({"index": i, "content": replacement})
                 changed += 1
         if changed:
             actions.append(f"A: shrank {changed} old tool results to <= {SHRINK_TO} chars")
             if size(working) <= limit_tokens:
-                return working, CompactionReport(before, size(working), actions, 0, fixed_tokens=fixed_overhead)
+                return working, CompactionReport(
+                    before, size(working), actions, 0,
+                    fixed_tokens=fixed_overhead, rewrites=rewrites,
+                )
 
         # -- pass B: stub out old tool results ------------------------------
         stubbed = 0
@@ -210,11 +226,15 @@ class Compactor:
             content = working[i].get("content")
             if isinstance(content, str) and len(content) > len(STUB):
                 working[i]["content"] = STUB
+                rewrites.append({"index": i, "content": STUB})
                 stubbed += 1
         if stubbed:
             actions.append(f"B: stubbed {stubbed} old tool results")
             if size(working) <= limit_tokens:
-                return working, CompactionReport(before, size(working), actions, 0, fixed_tokens=fixed_overhead)
+                return working, CompactionReport(
+                    before, size(working), actions, 0,
+                    fixed_tokens=fixed_overhead, rewrites=rewrites,
+                )
 
         # -- pass S: summarize the oldest groups ----------------------------
         summary_text: str | None = None

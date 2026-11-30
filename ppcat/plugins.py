@@ -149,7 +149,10 @@ def load_plugins(paths: list[str] | None, ctx: PluginContext) -> list[LoadedPlug
             module = importlib.util.module_from_spec(spec)
             sys.modules[module_name] = module
             spec.loader.exec_module(module)
-        except Exception as exc:  # noqa: BLE001 - a bad plugin must not kill the run
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
+            # SystemExit inherits BaseException, so `except Exception` missed it
+            # and a plugin calling sys.exit() killed the whole run -- despite
+            # this function promising it never raises.
             loaded.append(LoadedPlugin(str(path), False, f"{type(exc).__name__}: {exc}"))
             continue
 
@@ -159,7 +162,7 @@ def load_plugins(paths: list[str] | None, ctx: PluginContext) -> list[LoadedPlug
             continue
         try:
             register(ctx)
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
             loaded.append(LoadedPlugin(str(path), False, f"register() raised: {type(exc).__name__}: {exc}"))
             continue
         loaded.append(LoadedPlugin(str(path), True))

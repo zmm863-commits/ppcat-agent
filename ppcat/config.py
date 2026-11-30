@@ -119,7 +119,19 @@ def load(path: str | Path | None) -> Config:
             if kind is list:
                 values[dest] = [str(v) for v in (value or [])] if isinstance(value, list) else []
             elif kind is bool:
-                values[dest] = value
+                # TOML has real booleans; a quoted "false" is a STRING, and
+                # bool("false") is True. Coerce the obvious spellings instead of
+                # silently flipping a behaviour switch on.
+                if isinstance(value, str):
+                    lowered = value.strip().lower()
+                    if lowered in ("true", "yes", "on", "1"):
+                        values[dest] = True
+                    elif lowered in ("false", "no", "off", "0", ""):
+                        values[dest] = False
+                    else:
+                        continue
+                else:
+                    values[dest] = bool(value)
             else:
                 values[dest] = kind(value)
         except (TypeError, ValueError):

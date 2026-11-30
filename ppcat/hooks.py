@@ -122,8 +122,18 @@ class Policy:
                 call, f"工具 {name} 不在允许列表里（当前只允许：{', '.join(sorted(self.allow))}）"
             )
 
-        if self.dangerous and name in ("bash", "run_shell"):
-            command = str(call.arguments.get("command") or "")
+        if self.dangerous:
+            # Inspect any argument that looks like a shell command, not just the
+            # tools we happen to know: a plugin can register `my_shell` and the
+            # name-based check let `rm -rf /` straight through.
+            command = str(
+                call.arguments.get("command")
+                or call.arguments.get("cmd")
+                or call.arguments.get("script")
+                or ""
+            )
+            if not command:
+                command = " ".join(str(v) for v in call.arguments.values() if isinstance(v, str))
             for pattern, label in DANGEROUS_PATTERNS:
                 if re.search(pattern, command):
                     return self._record(call, f"命令命中危险模式（{label}），已拦截。如果确实要执行，请用户明确要求。")

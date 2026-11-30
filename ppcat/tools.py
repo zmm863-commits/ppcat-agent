@@ -38,6 +38,12 @@ def truncate(text: str, limit: int) -> tuple[str, bool]:
     """
     if limit <= 0 or len(text) <= limit:
         return text, False
+    # If the marker alone would exceed the cap there is no room for a marker:
+    # hard-cut and say so. Returning 48 chars for limit=10 breaks the contract
+    # callers rely on, and the failure is invisible until the context is full.
+    minimal_marker = "\n\n...[elided]...\n\n"
+    if limit <= len(minimal_marker):
+        return text[:limit], True
     removed = len(text)  # provisional; recomputed once the marker size is known
     marker = ""
     for _ in range(3):  # converges in one pass; the loop is for the digit count
@@ -53,7 +59,11 @@ def truncate(text: str, limit: int) -> tuple[str, bool]:
     budget = max(0, limit - len(marker))
     head = int(budget * 0.65)
     tail = budget - head
-    return text[:head] + marker + (text[-tail:] if tail else ""), True
+    result = text[:head] + marker + (text[-tail:] if tail else "")
+    if len(result) > limit:
+        # The marker did not fit either: the cap wins, always.
+        return text[:limit], True
+    return result, True
 
 
 @dataclass
@@ -119,7 +129,16 @@ class ToolRegistry:
         self.after_hooks = []         # plugin hooks: fn(ToolResult) -> ToolResult|None
         self.on_block = None          # callable(call, verdict) for the event stream
 
+    # Every provider requires this shape for a function name, and the web UI
+    # renders it: an unvalidated name is both a protocol error and an XSS vector.
+    _NAME_RE = __import__("re").compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+
     def add(self, tool: Tool) -> Tool:
+        if not self._NAME_RE.match(str(tool.name or "")):
+            raise ValueError(
+                f"bad tool name {tool.name!r}: letters, digits, underscore and dash only, "
+                f"starting with a letter, at most 64 characters"
+            )
         if tool.name in self._tools:
             raise ValueError(f"duplicate tool name: {tool.name}")
         self._tools[tool.name] = tool

@@ -145,14 +145,28 @@ def set_private_perms(path: Path) -> tuple[bool, str]:
     if not user:
         return False, "Windows: could not determine the user; file permissions are not restricted"
     try:
-        subprocess.run(
+        proc = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
             capture_output=True,
             timeout=10,
         )
-        return True, ""
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"Windows: icacls failed ({exc}); the file may be readable by other users"
+    # A non-zero return code means the ACL was NOT applied. Returning True here
+    # would make "the secret is protected" a lie -- the one thing this function
+    # exists to avoid.
+    if getattr(proc, "returncode", 0) != 0:
+        detail = ""
+        stderr = getattr(proc, "stderr", b"") or b""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        if stderr.strip():
+            detail = f": {stderr.strip()[:120]}"
+        return False, (
+            f"Windows: icacls exited {proc.returncode}{detail}; "
+            f"the file may be readable by other users"
+        )
+    return True, ""
 
 
 DATA_DIR = ".ppcat"

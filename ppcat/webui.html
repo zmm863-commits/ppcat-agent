@@ -318,7 +318,9 @@ function appendMessage(role, text) {
 
 function appendTool(name, args) {
   const node = el('div', 'tool');
-  node.innerHTML = '<b>' + name + '</b> ' + escapeHtml(args || '');
+  // Both halves must be escaped: the name comes from a plugin, and an
+  // unvalidated name rendered with innerHTML is arbitrary script execution.
+  node.innerHTML = '<b>' + escapeHtml(name) + '</b> ' + escapeHtml(args || '');
   $log.appendChild(node);
   return node;
 }
