@@ -2747,17 +2747,20 @@ class TestConsoleEncoding(unittest.TestCase):
         import sys
 
         root = pathlib.Path(__file__).resolve().parents[1]
+        # Capture BYTES and decode explicitly. `text=True` would decode with the
+        # host's preferred encoding, so the assertion would depend on the machine
+        # instead of on the behaviour under test.
         proc = subprocess.run(
             [sys.executable, "-c",
              "import sys; sys.path.insert(0, %r)\n"
              "from ppcat.plat import use_utf8_output\n"
              "use_utf8_output()\n"
              "print('中文可以打出来')\n" % str(root)],
-            capture_output=True, text=True,
+            capture_output=True,
             env={**__import__("os").environ, "PYTHONIOENCODING": "latin-1"},
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("中文可以打出来", proc.stdout)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("中文可以打出来", (proc.stdout or b"").decode("utf-8", "replace"))
 
     def test_the_cli_runs_under_a_latin1_console(self) -> None:
         """End to end: a real subcommand, not just the helper."""
@@ -2768,11 +2771,14 @@ class TestConsoleEncoding(unittest.TestCase):
         root = pathlib.Path(__file__).resolve().parents[1]
         proc = subprocess.run(
             [sys.executable, "-m", "ppcat.cli", "doctor"],
-            cwd=str(root), capture_output=True, text=True,
+            cwd=str(root), capture_output=True,
             env={**__import__("os").environ, "PYTHONIOENCODING": "latin-1",
                  "PYTHONPATH": str(root)},
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+        self.assertEqual(
+            proc.returncode, 0,
+            (proc.stderr or b"").decode("utf-8", "replace")[-400:],
+        )
 
 
 # --- 11u. one tool, one command, no model ----------------------------------
