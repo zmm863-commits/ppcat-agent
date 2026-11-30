@@ -150,7 +150,7 @@ def save_secret(key: str) -> Path:
     """Store a pasted key with 0600 and point the config at this file."""
     path = secrets_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"# written by the ppcat settings page\n{SECRETS_KEY}={key}\n", encoding="utf-8")
+    atomic_write_text(path, f"# written by the ppcat settings page\n{SECRETS_KEY}={key}\n")
     from .plat import set_private_perms
 
     enforced, note = set_private_perms(path)
@@ -158,6 +158,31 @@ def save_secret(key: str) -> Path:
         # Never pretend a secret is private when the OS would not make it so.
         print(f"[warn] {path}: {note}", file=sys.stderr)
     return path
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Write a file atomically: unique temp file, fsync, then os.replace.
+
+    A crash mid-write used to truncate the config. The temp name is unique
+    (mkstemp) rather than `<name>.tmp`: a fixed name means one leftover file
+    from a previous crash blocks every future save with FileExistsError, which
+    is worse than the bug being fixed.
+    """
+    import tempfile
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _split_comment(line: str) -> tuple[str, str]:
@@ -191,7 +216,7 @@ def update_toml(path: Path, values: dict[str, Any], section: str = "agent") -> N
     """
     path = Path(path)
     if not path.is_file():
-        path.write_text(f"[{section}]\n", encoding="utf-8")
+        atomic_write_text(path, f"[{section}]\n")
     lines = path.read_text(encoding="utf-8").splitlines()
 
     def fmt(value: Any) -> str:
@@ -229,7 +254,7 @@ def update_toml(path: Path, values: dict[str, Any], section: str = "agent") -> N
     for key, value in remaining.items():
         lines.insert(insert_at, f"{key} = {fmt(value)}")
         insert_at += 1
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(path, "\n".join(lines) + "\n")
 
 
 def mask(text: str, keep: int = 4) -> str:

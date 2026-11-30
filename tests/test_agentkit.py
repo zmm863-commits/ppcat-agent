@@ -1681,6 +1681,37 @@ class TestModelSettings(unittest.TestCase):
         self.assertTrue(view["has_key"])
         self.assertNotIn("supersecret", str(view))
 
+    def test_update_toml_is_atomic_and_survives_a_stale_temp_file(self) -> None:
+        """Two things must hold: no temp file left behind, and a leftover temp
+        file from an earlier crash must not block future saves.
+
+        The first version of this used a fixed `<name>.tmp`; a crash left one
+        behind and every later save raised FileExistsError.
+        """
+        import pathlib as _pathlib
+
+        from ppcat.modelsettings import update_toml
+
+        home = _tmpdir()
+        path = home / "ppcat.toml"
+        path.write_text('# starter\n[agent]\nprovider = "demo"\nmax_steps = 12\n', encoding="utf-8")
+
+        update_toml(path, {"provider": "openai", "model": "m-1"})
+        text = path.read_text(encoding="utf-8")
+        self.assertIn('# starter', text)
+        self.assertIn('provider = "openai"', text)
+        self.assertIn('model = "m-1"', text)
+        self.assertIn("max_steps = 12", text)
+        self.assertEqual(text.count("provider ="), 1)
+        self.assertEqual(
+            [p.name for p in _pathlib.Path(home).iterdir() if p.name != "ppcat.toml"], []
+        )
+
+        # a leftover temp file from a crash must not block the next save
+        (home / "ppcat.toml.tmp").write_text("残骸", encoding="utf-8")
+        update_toml(path, {"provider": "demo"})
+        self.assertIn('provider = "demo"', path.read_text(encoding="utf-8"))
+
     def test_save_secret_writes_0600(self) -> None:
         import os
         import stat as _stat
