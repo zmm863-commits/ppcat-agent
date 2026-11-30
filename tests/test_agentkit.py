@@ -78,6 +78,7 @@ class TestKernelPortability(unittest.TestCase):
         names = set(getattr(sys, "stdlib_module_names", ()))
         if names:
             return names
+        import pathlib
         import sysconfig
 
         stdlib = pathlib.Path(sysconfig.get_paths()["stdlib"])
