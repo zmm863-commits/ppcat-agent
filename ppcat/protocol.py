@@ -31,7 +31,9 @@ PROTOCOL_ID = f"{PROTOCOL_NAME}/{PROTOCOL_VERSION}"
 
 def describe(path: str | Path) -> dict[str, Any]:
     """Canonical, implementation-neutral view of one session log."""
-    log = SessionLog.load(Path(path))
+    # Read-only: no lock, so describing a fixture never leaves a
+    # .lock file beside it and never blocks a concurrent writer.
+    log = SessionLog.load(Path(path), lock=False)
     events = read_events(Path(path))
 
     terminal: dict[str, Any] | None = None

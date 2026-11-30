@@ -8,3 +8,7 @@ venv/
 .agentkit/
 .ppcat/
 *.log
+
+# 会话锁的旁路文件，运行时生成
+*.jsonl.lock
+*.lock

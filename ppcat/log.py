@@ -42,7 +42,9 @@ class LogError(Exception):
 class SessionLog:
     """Write side. One instance per session; appends and fsyncs on demand."""
 
-    def __init__(self, path: Path, events: list[Event] | None = None):
+    def __init__(
+        self, path: Path, events: list[Event] | None = None, lock: bool = True
+    ):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._events: list[Event] = list(events or [])
@@ -50,7 +52,11 @@ class SessionLog:
         self._lock_path = self.path.with_name(self.path.name + ".lock")
         self._lock_fh = None
         self._locked = False
-        self._take_lock()
+        # Readers pass lock=False. Locking a read-only use created stray
+        # `.lock` files next to protocol fixtures and would have blocked a
+        # legitimate `ppcat replay` while another process was writing.
+        if lock:
+            self._take_lock()
 
     def _take_lock(self) -> None:
         """Claim this session for writing.
@@ -104,8 +110,8 @@ class SessionLog:
         return log
 
     @classmethod
-    def load(cls, path: Path) -> "SessionLog":
-        return cls(path, read_events(Path(path)))
+    def load(cls, path: Path, lock: bool = True) -> "SessionLog":
+        return cls(path, read_events(Path(path)), lock=lock)
 
     # -- access -------------------------------------------------------------
 
