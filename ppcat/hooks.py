@@ -27,24 +27,39 @@ from typing import Any, Callable, Sequence
 # Commands that are almost never what the user meant. Not a sandbox: a speed
 # bump for the three ways an agent most often destroys a working machine.
 DANGEROUS_PATTERNS: list[tuple[str, str]] = [
-    (r"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rf]", "rm -rf"),
+    # `rm` with recursion AND force, in any spelling: -rf, -Rf, -fr, -r -f,
+    # --recursive --force. Requiring the literal string "rm -rf" was trivially
+    # bypassed by `rm --recursive --force /`, which is the same command.
+    (r"\brm\b(?=[^\n]*(?:-[a-zA-Z]*[rR]|--recursive\b))"
+     r"(?=[^\n]*(?:-[a-zA-Z]*[fF]|--force\b))",
+     "rm 递归强制删除"),
+    (r"\brm\b[^\n]*--no-preserve-root", "rm 针对根目录"),
     (r"\bmkfs(\.\w+)?\b", "格式化文件系统"),
     (r"\bdd\s+[^\n]*\bof=/dev/", "直接写块设备"),
     (r">\s*/dev/[sh]d[a-z]", "重定向到磁盘设备"),
     (r":\(\)\s*\{\s*:\|:&\s*\};:", "fork 炸弹"),
     (r"\bchmod\s+-R\s+777\s+/(\s|$)", "把根目录改成 777"),
     (r"\b(shutdown|reboot|halt|poweroff)\b", "关机/重启"),
-    (r"\bcurl\b[^\n]*\|\s*(ba)?sh\b", "把网上下载的脚本直接执行"),
+    # Downloading and piping straight into a shell, from either tool.
+    (r"\b(curl|wget|fetch)\b[^\n]*\|\s*(ba|z|k)?sh\b", "把网上下载的脚本直接执行"),
     (r"\bgit\s+push\s+[^\n]*--force\b", "强推覆盖远端"),
+    # find / -delete removes files with no confirmation and no output.
+    (r"\bfind\b[^\n]*\s-delete\b", "find -delete 批量删除"),
     # Destructive to WORK IN PROGRESS, not to the machine. An agent that has
-    # just written code can silently throw it away with one of these -- which is
-    # exactly what happened once during development.
+    # just written code can silently throw it away with one of these.
     (r"\bgit\s+checkout\s+--", "git checkout -- 丢弃工作区改动"),
-    (r"\bgit\s+checkout\s+(\.|\*)(\s|$)", "git checkout . 丢弃工作区改动"),
+    (r"\bgit\s+checkout\s+(-[a-zA-Z]+\s+)?(\.|\*)(\s|$)", "git checkout . 丢弃工作区改动"),
     (r"\bgit\s+reset\s+[^\n]*--hard", "git reset --hard 丢弃提交"),
     (r"\bgit\s+clean\s+-[a-zA-Z]*[fd]", "git clean 删除未跟踪文件"),
     (r"\bgit\s+restore\b(?!\s+--staged)", "git restore 丢弃工作区改动"),
     (r"\bgit\s+stash\s+(drop|clear)\b", "git stash drop/clear 删除暂存"),
+    # Windows equivalents. The kernel runs there too, and "it is a Unix filter"
+    # is not an answer when `bash` dispatches to cmd.exe.
+    (r"\bformat\s+[a-zA-Z]:", "format 格式化磁盘"),
+    (r"\bdel\s+/[a-zA-Z]*[fsq]", "del 静默递归删除"),
+    (r"\brmdir\s+/[a-zA-Z]*s", "rmdir 递归删除"),
+    (r"\bRemove-Item\b[^\n]*-[a-zA-Z]*Recurse", "Remove-Item -Recurse"),
+    (r"\bcipher\s+/w", "cipher /w 擦除磁盘"),
 ]
 
 

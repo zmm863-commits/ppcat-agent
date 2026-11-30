@@ -235,16 +235,24 @@ def read_events(path: Path) -> list[Event]:
     events: list[Event] = []
     with open(path, encoding="utf-8") as fh:
         unknown: list[dict] = []
+        total_lines = 0
         for lineno, line in enumerate(fh, 1):
+            total_lines = lineno
             line = line.strip()
             if not line:
                 continue
             try:
                 raw = json.loads(line)
             except json.JSONDecodeError as exc:
-                # A crash mid-write leaves one truncated tail line. Dropping it
-                # is correct and is exactly why we fsync tool results.
-                if lineno == _last_line_number(path):
+                # Two different situations, deliberately handled differently:
+                #
+                #  * the file does not end with a newline and this is that last
+                #    line -> the writer died mid-append. Dropping it is correct
+                #    and is exactly why tool results are fsynced.
+                #  * anything else -> the line was fully written and is still
+                #    not valid JSON. That is real corruption; hiding it would
+                #    silently lose history, so it must surface.
+                if _tail_is_truncated(path) and lineno == total_lines:
                     break
                 raise LogError(f"{path}:{lineno}: corrupt event: {exc}") from exc
             try:
@@ -275,9 +283,21 @@ def _restore_seq(events: list[Event]) -> list[Event]:
     return events
 
 
-def _last_line_number(path: Path) -> int:
+def _tail_is_truncated(path: Path) -> bool:
+    """True when the file ends mid-write (no terminating newline).
+
+    Counting newlines was off by one for any file that ends with a newline,
+    which made the "drop the truncated tail line" branch unreachable in the most
+    common case -- a corrupt last line raised LogError instead of being dropped,
+    and the whole session became unreadable.
+    """
     with open(path, "rb") as fh:
-        return fh.read().count(b"\n") + 1
+        fh.seek(0, 2)
+        size = fh.tell()
+        if size == 0:
+            return False
+        fh.seek(-1, 2)
+        return fh.read(1) != b"\n"
 
 
 def render(events: Iterable[Event], limit: int = 400) -> str:

@@ -58,6 +58,9 @@ class SessionReport:
     tool_failures: list[dict[str, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
     stop_reasons: dict[str, int] = field(default_factory=dict)
+    # Why this file could not be read, if it could not. A corrupt session must
+    # show up as one bad row, not take the whole report down with a traceback.
+    problem: str = ""
     # Parallelism: how many tool calls the model bundles into one step. High is
     # good -- each extra step is a full round trip that re-sends the history.
     calls_per_step: list[int] = field(default_factory=list)
@@ -183,10 +186,22 @@ def analyze(path: Path | str) -> SessionReport:
 
 
 def analyze_dir(directory: Path | str) -> list[SessionReport]:
+    """Analyse every session in a directory, degrading instead of raising.
+
+    One truncated or hand-edited file used to abort the entire usage report with
+    a Python traceback -- the opposite of this project's rule that failures
+    become results, not exceptions. A broken file is now a row that says so.
+    """
     directory = Path(directory)
     if not directory.exists():
         return []
-    return [analyze(path) for path in sorted(directory.glob("*.jsonl"))]
+    reports: list[SessionReport] = []
+    for path in sorted(directory.glob("*.jsonl")):
+        try:
+            reports.append(analyze(path))
+        except Exception as exc:  # noqa: BLE001 - one bad file must not hide the rest
+            reports.append(SessionReport(name=path.name, problem=f"{type(exc).__name__}: {exc}"[:200]))
+    return reports
 
 
 def render(
@@ -196,6 +211,7 @@ def render(
 ) -> str:
     if not reports:
         return "no sessions found"
+    broken = [r for r in reports if r.problem]
 
     lines: list[str] = []
     total_prompt = sum(r.prompt_tokens for r in reports)
@@ -209,8 +225,16 @@ def render(
     total_retries = sum(r.retries for r in reports)
 
     lines.append("=" * 76)
-    lines.append(f"  使用记录 · {len(reports)} 个会话")
+    readable = len(reports) - len(broken)
+    suffix = f"（{len(broken)} 个无法读取）" if broken else ""
+    lines.append(f"  使用记录 · {readable} 个会话{suffix}")
     lines.append("=" * 76)
+    if broken:
+        lines.append("")
+        lines.append("  无法读取的会话")
+        for report in broken:
+            lines.append(f"    {report.name[:30]:<30} {report.problem}")
+        lines.append("")
     lines.append(
         f"  轮次 {total_turns}   步 {total_steps}   工具调用 {total_tools}"
         f"   失败 {total_failures}   压缩 {total_compactions}   重试 {total_retries}"

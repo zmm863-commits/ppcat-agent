@@ -10,7 +10,7 @@
 
 ## 它现在是什么
 
-约 2,000 行内核，**只用 Python 标准库**，Python 3.9 起。
+内核四文件（事件/日志/循环/预算）**1,421 行**，整个包 7,000 行左右，**只用 Python 标准库**，Python 3.9 起。
 
 | 已经有 | 还没有（等你来加） |
 |---|---|
@@ -49,6 +49,8 @@ ppcat replay <会话文件>        # 逐条看它每一步做了什么
 内核只 import Python 标准库。**没有 requests、没有 pydantic、没有 openai SDK。**
 
 - Python **3.9 起**（不是 3.11）
+- Windows 可用，但 `bash` 工具走 `cmd.exe`：`grep`/`sed`/`find` 不存在，
+  system prompt 会自动带上这条提醒。要 Unix 工具请用 WSL
 - 树莓派、Android/Termux、Windows、内网离线机器、没有 pip 的容器
 - `ppcat doctor` 一条命令告诉你这台机器能跑什么
 
@@ -349,7 +351,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：149 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：160 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -406,7 +408,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          149 个测试
+tests/          160 个测试
 bench/          性能基准
 ```
 
