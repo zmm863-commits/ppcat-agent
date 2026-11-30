@@ -127,21 +127,34 @@ def _console_codepage_encoding() -> str:
 def decode(raw: bytes | str | None) -> str:
     """Decode subprocess output without guessing wrong on Chinese Windows.
 
-    Order matters more than the list itself. `cp1252` (like `latin-1`) can decode
-    ALMOST ANY byte sequence without raising, so if it comes before the Chinese
-    codecs every GBK output silently turns to mojibake -- `驱动器` became
-    `Çý¶¯Æ÷`. The lossless-but-wrong codecs must come last.
+    Order matters more than the list itself. `cp1252`, `cp437` and `latin-1` can
+    decode ALMOST ANY byte sequence without raising, so if one of them comes
+    before the Chinese codecs every GBK output silently turns to mojibake --
+    `驱动器` became `Çý¶¯Æ÷`. Those codecs must come last.
+
+    Known limit: on Windows a Latin-1 byte such as `é` (0xe9) is also a valid
+    GBK lead byte, so `café` may come back as `cafΘ`. There is no reliable way to
+    tell them apart from bytes alone; this project assumes a Chinese Windows
+    console, where GBK is the common case.
     """
     if raw is None:
         return ""
     if isinstance(raw, str):
         return raw
 
-    candidates = ["utf-8", "utf-8-sig", _console_codepage_encoding(), _preferred_encoding()]
+    # Ordering rule: multi-byte, byte-precise codecs first; single-byte legacy
+    # codecs (cp437, cp850, cp1252, latin-1) LAST, because they accept almost
+    # any byte sequence without raising. Putting the console codepage early was
+    # the same bug one level down: GitHub's Windows runner reports cp437, which
+    # happily decoded GBK bytes into `Çý¶¯Æ÷` before gbk was ever tried.
+    candidates: list[str] = ["utf-8", "utf-8-sig"]
     if WINDOWS:
-        # Chinese, Traditional Chinese, Japanese, Korean consoles.
         candidates += ["gbk", "cp936", "big5", "cp950", "cp932", "cp949"]
-    candidates += ["cp1252"]   # never fails; last resort only
+        console = _console_codepage_encoding()
+        if console:
+            candidates.append(console)
+    candidates.append(_preferred_encoding())
+    candidates.append("cp1252")   # never fails; last resort only
 
     seen: set[str] = set()
     for encoding in candidates:

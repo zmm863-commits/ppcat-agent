@@ -2823,6 +2823,26 @@ class TestChineseWindowsDecoding(unittest.TestCase):
             self.assertEqual(plat.decode("你好，世界".encode("utf-8")), "你好，世界")
             self.assertEqual(plat.decode(b"plain ascii"), "plain ascii")
 
+    def test_a_single_byte_console_codepage_does_not_win(self) -> None:
+        """The first attempt at this fix still failed on real Windows.
+
+        GitHub's Windows runner reports console codepage 437, and cp437 accepts
+        any byte without raising -- so trying the console codepage before gbk
+        produced the same `Çý¶¯Æ÷` mojibake the fix was meant to remove. The
+        ordering, not the list, was the bug.
+        """
+        import unittest.mock as mock
+
+        import ppcat.plat as plat
+
+        with mock.patch.object(plat, "WINDOWS", True), \
+             mock.patch.object(plat, "_console_codepage_encoding", return_value="cp437"), \
+             mock.patch.object(plat, "_preferred_encoding", return_value="cp1252"):
+            self.assertEqual(plat.decode("驱动器".encode("gbk")), "驱动器")
+            self.assertEqual(plat.decode("错误: 无法访问".encode("gbk")), "错误: 无法访问")
+            # plain ASCII is unaffected whatever the order
+            self.assertEqual(plat.decode(b"dir /w"), "dir /w")
+
     def test_bash_tool_output_is_not_mojibake(self) -> None:
         """The end-to-end path: what the model actually sees."""
         import unittest.mock as mock
