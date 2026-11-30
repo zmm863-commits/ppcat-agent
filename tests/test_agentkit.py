@@ -174,6 +174,38 @@ class TestLogInvariant(unittest.TestCase):
         loaded.close()
         self.assertEqual(len(events), 2)
 
+    def test_a_complete_but_corrupt_line_is_an_error_not_a_dropped_tail(self) -> None:
+        """Locks the distinction between two similar-looking cases.
+
+        * killed mid-append -> the last line has no newline -> drop it, recover.
+        * a fully written line that is not JSON -> real damage -> say so.
+
+        An external audit called the old `count(b"\\n") + 1` helper an off-by-one
+        bug that made recovery impossible. Checked by differential testing: old
+        and new agree on every realistic input, because a truncated append never
+        ends with a newline. So this is a readability change, not a bug fix --
+        and this test exists to keep the two cases distinct.
+        """
+        from ppcat.log import LogError, read_events
+
+        truncated = _tmpdir() / "truncated.jsonl"
+        log = new_session(truncated, persona="p", model="t")
+        log.append(USER_MESSAGE, {"text": "hello"})
+        log.close()
+        with open(truncated, "a", encoding="utf-8") as fh:
+            fh.write("BAD")                      # no trailing newline
+        self.assertEqual(len(read_events(truncated)), 2)
+
+        corrupt = _tmpdir() / "corrupt.jsonl"
+        log = new_session(corrupt, persona="p", model="t")
+        log.append(USER_MESSAGE, {"text": "hello"})
+        log.close()
+        with open(corrupt, "a", encoding="utf-8") as fh:
+            fh.write("BAD\n")                    # complete line, still not JSON
+        with self.assertRaises(LogError) as ctx:
+            read_events(corrupt)
+        self.assertIn("not truncated mid-append", str(ctx.exception))
+
 
 # --- 3. resume -------------------------------------------------------------
 
