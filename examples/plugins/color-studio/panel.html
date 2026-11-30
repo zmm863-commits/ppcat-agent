@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>色板工坊</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif;
+    background: #0d1117; color: #dbe6f5; font-size: 13px;
+  }
+  h1 { font-size: 13px; margin: 0 0 4px; font-weight: 600; }
+  .hint { color: #7b8aa3; font-size: 11px; margin-bottom: 12px; line-height: 1.5; }
+  .row { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+  input[type="text"], select {
+    flex: 1; background: #131a24; color: #dbe6f5; border: 1px solid #24303f;
+    border-radius: 8px; padding: 8px 10px; font: 12.5px/1.5 inherit; outline: none;
+  }
+  input[type="color"] {
+    width: 44px; height: 36px; padding: 0; border: 1px solid #24303f;
+    border-radius: 8px; background: #131a24; cursor: pointer;
+  }
+  input:focus, select:focus { border-color: #5f9cf8; }
+  .swatch {
+    height: 52px; border-radius: 8px; border: 1px solid #24303f;
+    display: flex; align-items: center; justify-content: center;
+    font: 600 12px ui-monospace, monospace; letter-spacing: .02em;
+    cursor: pointer; user-select: all;
+  }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 6px 0 12px; }
+  .grid.two { grid-template-columns: repeat(2, 1fr); }
+  .grid.five { grid-template-columns: repeat(5, 1fr); }
+  .label { color: #7b8aa3; font-size: 11px; margin: 10px 0 4px; }
+  .contrast-card {
+    background: #131a24; border: 1px solid #24303f; border-radius: 8px;
+    padding: 10px 12px; margin-bottom: 8px;
+  }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 99px;
+    font-size: 11px; font-weight: 600; margin-right: 6px;
+  }
+  .badge.ok { background: #143d2a; color: #59c98d; }
+  .badge.bad { background: #3d1520; color: #f2718a; }
+  .sample {
+    margin-top: 8px; padding: 12px; border-radius: 8px; font-size: 15px;
+    font-weight: 600; line-height: 1.5;
+  }
+  button {
+    padding: 8px 14px; border-radius: 8px; border: 0;
+    background: #5f9cf8; color: #04101f; font: 600 12.5px system-ui; cursor: pointer;
+  }
+  button.ghost { background: #24303f; color: #dbe6f5; }
+  .btn-row { display: flex; gap: 8px; margin-top: 10px; }
+  .btn-row button { flex: 1; }
+  #status { margin-top: 10px; font-size: 11.5px; color: #7b8aa3; min-height: 16px; }
+  #status.ok { color: #59c98d; }
+  #status.err { color: #f2718a; }
+  pre {
+    background: #131a24; border: 1px solid #24303f; border-radius: 8px;
+    padding: 10px; font-size: 11px; overflow: auto; max-height: 140px; margin: 8px 0 0;
+  }
+</style>
+</head>
+<body>
+  <h1>色板工坊</h1>
+  <div class="hint">点色块复制色值 · 对比度按 WCAG 计算 · 可导出 CSS / Tailwind</div>
+
+  <div class="row">
+    <input type="color" id="picker" value="#3b82f6">
+    <input type="text" id="hex" value="#3b82f6" placeholder="#3b82f6">
+    <select id="fmt">
+      <option value="css">CSS 变量</option>
+      <option value="tailwind">Tailwind</option>
+      <option value="list">纯色列表</option>
+    </select>
+  </div>
+
+  <div class="label">主色 · 点击复制</div>
+  <div class="grid two">
+    <div class="swatch" id="sw-base"></div>
+    <div class="swatch" id="sw-fg"></div>
+  </div>
+
+  <div class="label">可读性（对比白 / 黑 / 建议前景）</div>
+  <div id="contrast"></div>
+  <div class="sample" id="sample">Aa 色板工坊 · 你的界面文字预览</div>
+
+  <div class="label">明暗阶</div>
+  <div class="grid five" id="shades"></div>
+
+  <div class="label">互补 · 类似 · 三角</div>
+  <div class="grid two" id="comp"></div>
+  <div class="grid" id="anal"></div>
+  <div class="grid" id="tri"></div>
+
+  <div class="btn-row">
+    <button id="copy">复制色值</button>
+    <button id="export" class="ghost">导出代码</button>
+    <button id="insert" class="ghost">插入到对话</button>
+  </div>
+  <pre id="out" style="display:none"></pre>
+  <div id="status">正在连接宿主…</div>
+
+<script>
+let seq = 0;
+const pending = new Map();
+const $status = document.getElementById('status');
+const $ = (id) => document.getElementById(id);
+
+function call(path, method, body, headers, raw) {
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    parent.postMessage({ type: 'ppcat.call', id, path, method, body, headers, raw }, '*');
+    setTimeout(() => {
+      if (pending.has(id)) { pending.delete(id); reject(new Error('宿主超时')); }
+    }, 20000);
+  });
+}
+window.addEventListener('message', (event) => {
+  const msg = event.data || {};
+  if (msg.type === 'ppcat.init') {
+    $status.textContent = '已连接宿主 · 工作区 #' + msg.workspace;
+    $status.className = '';
+  }
+  if (msg.type === 'ppcat.result') {
+    const job = pending.get(msg.id);
+    if (!job) return;
+    pending.delete(msg.id);
+    msg.ok ? job.resolve(msg.data) : job.reject(new Error(msg.data && msg.data.error || ('HTTP ' + msg.status)));
+  }
+});
+parent.postMessage({ type: 'ppcat.hello' }, '*');
+
+// ---- 纯前端颜色计算（与 plugin.py 同一套算法，面板不依赖模型） ----
+function parseColor(raw) {
+  const s = (raw || '').trim();
+  const named = { '黑':'#000000','白':'#ffffff','红':'#dc2626','绿':'#22c55e','蓝':'#2563eb','黄':'#eab308','橙':'#f97316','紫':'#a855f7','灰':'#6b7280' };
+  if (named[s]) s = named[s];
+  let m = s.match(/^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+  if (m) {
+    let h = m[1];
+    if (h.length === 3) h = h.split('').map(c => c + c).join('');
+    return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)];
+  }
+  m = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (m) return [+m[1], +m[2], +m[3]];
+  return null;
+}
+function toHex(rgb) {
+  return '#' + rgb.map(v => Math.max(0, Math.min(255, v | 0)).toString(16).padStart(2, '0')).join('');
+}
+function toHsl([r, g, b]) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  let h = 0, s = 0; const l = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+  }
+  return [h, s * 100, l * 100];
+}
+function fromHsl(h, s, l) {
+  h = ((h % 360) + 360) % 360 / 360; s /= 100; l /= 100;
+  const hue2rgb = (p, q, t) => {
+    if (t < 0) t += 1; if (t > 1) t -= 1;
+    if (t < 1/6) return p + (q - p) * 6 * t;
+    if (t < 1/2) return q;
+    if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+    return p;
+  };
+  let r, g, b;
+  if (s === 0) { r = g = b = l; }
+  else {
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    r = hue2rgb(p, q, h + 1/3); g = hue2rgb(p, q, h); b = hue2rgb(p, q, h - 1/3);
+  }
+  return [r * 255, g * 255, b * 255].map(v => Math.round(v));
+}
+function luminance([r, g, b]) {
+  const ch = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+  return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+}
+function contrast(a, b) {
+  const la = luminance(a), lb = luminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+function fgOn(bg) {
+  return contrast(bg, [0,0,0]) >= contrast(bg, [255,255,255]) ? [0,0,0] : [255,255,255];
+}
+function swatch(el, rgb, label) {
+  el.style.background = toHex(rgb);
+  el.style.color = toHex(fgOn(rgb));
+  el.textContent = label || toHex(rgb);
+  el.onclick = () => {
+    const t = toHex(rgb);
+    navigator.clipboard && navigator.clipboard.writeText(t);
+    $status.textContent = '已复制 ' + t;
+    $status.className = 'ok';
+  };
+}
+
+function render() {
+  const raw = $('hex').value;
+  const base = parseColor(raw);
+  if (!base) {
+    $status.textContent = '颜色看不懂，试试 #3b82f6';
+    $status.className = 'err';
+    return;
+  }
+  $status.textContent = '已连接宿主 · 面板计算中';
+  $status.className = '';
+  const hex = toHex(base);
+  $('picker').value = hex.length === 7 ? hex : '#3b82f6';
+
+  const fg = fgOn(base);
+  swatch($('sw-base'), base, '主色 ' + hex);
+  swatch($('sw-fg'), fg, '前景 ' + toHex(fg));
+
+  const white = [255,255,255], black = [0,0,0];
+  const rows = [
+    ['对白字', contrast(base, white)],
+    ['对黑字', contrast(base, black)],
+    ['主色 vs 前景', contrast(base, fg)],
+  ];
+  $('contrast').innerHTML = rows.map(([name, r]) => {
+    const ok = r >= 4.5;
+    return `<div class="contrast-card">
+      <span class="badge ${ok ? 'ok' : 'bad'}">${ok ? 'AA 达标' : 'AA 不足'}</span>
+      <span>${name} · <b>${r.toFixed(2)}:1</b>
+      ${r >= 7 ? ' · AAA' : r >= 3 ? ' · 大字可用' : ''}</span>
+    </div>`;
+  }).join('');
+
+  const sample = $('sample');
+  sample.style.background = hex;
+  sample.style.color = toHex(fg);
+
+  const [h, s, l] = toHsl(base);
+  const shades = [20, 35, 50, 65, 80].map(ll => fromHsl(h, s, ll));
+  $('shades').innerHTML = '';
+  shades.forEach(rgb => {
+    const d = document.createElement('div');
+    d.className = 'swatch';
+    swatch(d, rgb);
+    $('shades').appendChild(d);
+  });
+
+  const paint = (id, colors) => {
+    const box = $(id);
+    box.innerHTML = '';
+    colors.forEach(rgb => {
+      const d = document.createElement('div');
+      d.className = 'swatch';
+      swatch(d, rgb);
+      box.appendChild(d);
+    });
+  };
+  paint('comp', [base, fromHsl(h + 180, s, l)]);
+  paint('anal', [fromHsl(h - 30, s, l), base, fromHsl(h + 30, s, l)]);
+  paint('tri', [base, fromHsl(h + 120, s, l), fromHsl(h + 240, s, l)]);
+}
+
+function exportCode() {
+  const base = parseColor($('hex').value);
+  if (!base) return;
+  const fmt = $('fmt').value;
+  const [h, s, l] = toHsl(base);
+  const shades = [20, 35, 50, 65, 80].map(ll => fromHsl(h, s, ll));
+  let text = '';
+  if (fmt === 'css') {
+    text = `:root {\n  --color-brand: ${toHex(base)};\n  --color-brand-hsl: ${h.toFixed(0)} ${s.toFixed(0)}% ${l.toFixed(0)}%;\n  --color-brand-fg: ${toHex(fgOn(base))};\n`;
+    shades.slice().reverse().forEach((c, i) => { text += `  --color-brand-${(i+1)*100}: ${toHex(c)};\n`; });
+    text += '}\n';
+  } else if (fmt === 'tailwind') {
+    text = `theme: {\n  extend: {\n    colors: {\n      brand: {\n        DEFAULT: "${toHex(base)}",\n`;
+    shades.slice().reverse().forEach((c, i) => { text += `        "${(i+1)*100}": "${toHex(c)}",\n`; });
+    text += '      }\n    }\n  }\n}';
+  } else {
+    text = [toHex(base), toHex(fgOn(base)), ...shades.slice().reverse().map(toHex)].join('\n');
+  }
+  $('out').style.display = 'block';
+  $('out').textContent = text;
+  if (navigator.clipboard) navigator.clipboard.writeText(text);
+  $status.textContent = '已导出并复制到剪贴板（' + fmt + '）';
+  $status.className = 'ok';
+}
+
+$('picker').addEventListener('input', (e) => {
+  $('hex').value = e.target.value;
+  render();
+});
+$('hex').addEventListener('input', render);
+$('export').addEventListener('click', exportCode);
+$('copy').addEventListener('click', () => {
+  const t = $('hex').value.trim();
+  if (navigator.clipboard) navigator.clipboard.writeText(t);
+  $status.textContent = '已复制 ' + t;
+  $status.className = 'ok';
+});
+$('insert').addEventListener('click', () => {
+  const t = $('hex').value.trim() + '（对比度见色板面板）';
+  parent.postMessage({ type: 'ppcat.insert', text: t }, '*');
+  $status.textContent = '已插入到对话框';
+  $status.className = 'ok';
+});
+
+render();
+</script>
+</body>
+</html>
