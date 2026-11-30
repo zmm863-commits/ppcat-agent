@@ -161,7 +161,12 @@ def build_parser() -> argparse.ArgumentParser:
     replay = sub.add_parser("replay", help="render a session log")
     replay.add_argument("log")
 
-    sub.add_parser("tools", help="list registered tools")
+    tools_cmd = sub.add_parser("tools", help="list registered tools")
+    tools_cmd.add_argument("--workspace", default=".", help="tool sandbox root")
+    tools_cmd.add_argument(
+        "--plugin", action="append", default=[], metavar="FILE_OR_NAME",
+        help="include this plugin's tools (repeatable)",
+    )
 
     skills_cmd = sub.add_parser("skills", help="list skills found in a directory")
     skills_cmd.add_argument("--skills", required=True)
@@ -671,7 +676,18 @@ def cmd_web(args: argparse.Namespace) -> int:
 
 
 def cmd_tools(args: argparse.Namespace) -> int:
-    registry = default_tools(".")
+    """List the tools a session would actually have.
+
+    Plugins are included so a newcomer can check their own plugin works without
+    needing a model or an API key -- that is the whole point of a first run.
+    """
+    workspace = Path(getattr(args, "workspace", ".") or ".").resolve()
+    registry = default_tools(workspace)
+    specs = list(getattr(args, "plugin", []) or [])
+    if specs:
+        from .skills import SkillRegistry
+
+        _apply_plugins(args, registry, SkillRegistry(), workspace)
     for name in registry.names():
         print(name)
     return 0
