@@ -1,4 +1,14 @@
-# ppcat-plugins：插件仓库的规范
+# ppcat-plugins：插件仓库的规范（**尚未建立**）
+
+> ⚠️ **现状**：`ppcat-plugins` 这个仓库还不存在（访问是 404）。
+> 现在要贡献插件，请直接 PR 到主仓库的 `examples/plugins/` 下，
+> 见 [CONTRIBUTING.md](../CONTRIBUTING.md) 第 5 节。
+>
+> 下面这份规范是**目标状态**，等插件数量真的多到主仓库放不下时再建。
+> 保留它是因为审核标准比仓库本身更难想清楚。
+
+---
+
 
 一个 GitHub 仓库（`ppcat-plugins`），插件走 PR 审核后合入。这是**审核制**，不是自动发布。
 

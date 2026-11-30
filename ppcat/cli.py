@@ -15,6 +15,7 @@ actually want an event.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import sys
@@ -172,6 +173,23 @@ def build_parser() -> argparse.ArgumentParser:
     tools_cmd.add_argument(
         "--plugin", action="append", default=[], metavar="FILE_OR_NAME",
         help="include this plugin's tools (repeatable)",
+    )
+
+    tool_cmd = sub.add_parser(
+        "tool", help="run one tool by name, without a model (plugin验收用)"
+    )
+    tool_cmd.add_argument("name", help="tool name, as printed by `ppcat tools`")
+    tool_cmd.add_argument(
+        "--args", default="{}", metavar="JSON", help='arguments as a JSON object, e.g. \'{"path":"a.txt"}\''
+    )
+    tool_cmd.add_argument("--workspace", default=".", help="tool sandbox root")
+    tool_cmd.add_argument(
+        "--plugin", action="append", default=[], metavar="FILE_OR_NAME",
+        help="include this plugin's tools (repeatable)",
+    )
+    tool_cmd.add_argument(
+        "--block-dangerous", action="store_true", default=False,
+        help="apply the dangerous-command gate to this call too",
     )
 
     skills_cmd = sub.add_parser("skills", help="list skills found in a directory")
@@ -755,6 +773,51 @@ def cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tool(args: argparse.Namespace) -> int:
+    """Run ONE tool by name, without a model.
+
+    `ppcat run --plugin my-tool` does not exercise the plugin: the demo script
+    model never picks the new tool, so the README's verification advice proved
+    nothing. Plugin authors need a way to see their tool actually execute, with
+    no API key involved.
+    """
+    workspace = Path(getattr(args, "workspace", ".") or ".").resolve()
+    registry = default_tools(workspace)
+    skills = SkillRegistry()
+    if getattr(args, "plugin", None):
+        _apply_plugins(args, registry, skills, workspace)
+    _apply_policy(args, registry)
+
+    name = args.name
+    if name not in registry.names():
+        print(f"[error] no such tool: {name}", file=sys.stderr)
+        print(f"        available: {', '.join(sorted(registry.names()))}", file=sys.stderr)
+        return 2
+
+    raw = args.args or "{}"
+    try:
+        arguments = json.loads(raw)
+    except ValueError as exc:
+        print(f"[error] --args must be JSON: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(arguments, dict):
+        print("[error] --args must be a JSON object", file=sys.stderr)
+        return 2
+
+    # Go through the real registry, not tool.fn: policy, before/after hooks and
+    # the output cap all apply, so this verifies the same path a model would use.
+    results = registry.run([{"id": "cli", "name": name, "arguments": arguments}])
+    if not results:
+        print("[error] the call was refused by policy and produced no result", file=sys.stderr)
+        return 3
+    result = results[0]
+    if result.is_error:
+        print(result.content, file=sys.stderr)
+        return 1
+    print(result.content)
+    return 0
+
+
 def cmd_skills(args: argparse.Namespace) -> int:
     skills = SkillRegistry()
     found = skills.load_dir(Path(args.skills))
@@ -844,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
         "replay": cmd_replay,
         "tools": cmd_tools,
         "skills": cmd_skills,
+        "tool": cmd_tool,
         "doctor": cmd_doctor,
         "init": cmd_init,
         "plugin": cmd_plugin,

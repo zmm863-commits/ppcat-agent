@@ -8,8 +8,11 @@ version = "0.2.0"
 description = "ppcat agent — a minimal, dependency-free agent kernel: log-first, skills on demand, verified completion."
 readme = "README.md"
 requires-python = ">=3.9"
-license = { file = "LICENSE" }
-license-files = ["LICENSE"]
+# Classic table form: `license-files` inside [project] is a PEP 639 field that
+# setuptools < 77 rejects outright (ValueError: project must not contain
+# {'license-files'}), which made `pip install` impossible. The file list lives
+# in [tool.setuptools] below, where every version accepts it.
+license = { text = "MIT" }
 keywords = ["agent", "llm", "harness", "log", "replay"]
 classifiers = [
   "Programming Language :: Python :: 3.9",

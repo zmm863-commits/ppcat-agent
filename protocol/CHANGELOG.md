@@ -9,7 +9,7 @@
 
 ### 内容
 
-- 8 种事件：`session.start`、`user.message`、`assistant.message`、`tool.result`、
+- 9 种事件：`session.start`、`user.message`、`assistant.message`、`tool.result`、
   `loop.end`、`compaction`、`retry`、`check.result`
 - 请求重建规则（`messages`）：system 前置、未完成的工具轮整轮扣下、tool 结果紧随调用
 - 压缩规则（`compaction`）：按 `covered_prefix` 折叠非 system 前缀，换入 `summary_message`

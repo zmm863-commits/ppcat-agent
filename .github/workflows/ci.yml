@@ -25,6 +25,12 @@ jobs:
             os: ubuntu-latest
           - python: "3.12"
             os: ubuntu-latest
+          # The kernel runs on Windows too, and the session lock uses a
+          # completely different API there (msvcrt instead of fcntl). Without a
+          # Windows job a lock regression stays invisible until a user hits it --
+          # which is exactly what happened once.
+          - python: "3.12"
+            os: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

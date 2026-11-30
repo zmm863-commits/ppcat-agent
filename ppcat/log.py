@@ -47,6 +47,8 @@ class SessionLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._events: list[Event] = list(events or [])
         self._fh = open(self.path, "a", encoding="utf-8")
+        self._lock_path = self.path.with_name(self.path.name + ".lock")
+        self._lock_fh = None
         self._locked = False
         self._take_lock()
 
@@ -60,11 +62,20 @@ class SessionLog:
         """
         from .plat import LockBusy, LockUnavailable, lock_file
 
+        # Lock a SIDECAR file, not the log itself. Windows byte-range locks are
+        # mandatory: locking the JSONL would make every concurrent read fail
+        # with PermissionError, and the web shell reads session files while it
+        # holds them open. A separate .lock file serialises writers without
+        # getting in the way of readers.
         try:
-            lock_file(self._fh)
+            self._lock_fh = open(self._lock_path, "a+", encoding="utf-8")
+            lock_file(self._lock_fh)
             self._locked = True
         except LockBusy as exc:
             self._fh.close()
+            if self._lock_fh is not None:
+                self._lock_fh.close()
+                self._lock_fh = None
             raise LogError(
                 f"{self.path} is being written by another process ({exc}).\n"
                 f"  Two writers would duplicate seq numbers and make the session "
@@ -74,6 +85,9 @@ class SessionLog:
         except LockUnavailable:
             # Some network filesystems cannot lock. Losing the guarantee is
             # better than refusing to run, but the user deserves to know.
+            if self._lock_fh is not None:
+                self._lock_fh.close()
+                self._lock_fh = None
             print(
                 f"[warn] {self.path}: this filesystem cannot lock files; "
                 f"concurrent writers are not protected",
@@ -115,11 +129,14 @@ class SessionLog:
 
     def close(self) -> None:
         if not self._fh.closed:
-            if self._locked:
+            if self._locked and self._lock_fh is not None:
                 from .plat import unlock_file
 
-                unlock_file(self._fh)
+                unlock_file(self._lock_fh)
                 self._locked = False
+            if self._lock_fh is not None:
+                self._lock_fh.close()
+                self._lock_fh = None
             self._fh.close()
 
     def __enter__(self) -> "SessionLog":

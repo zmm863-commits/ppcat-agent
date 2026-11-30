@@ -2733,6 +2733,60 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11u. one tool, one command, no model ----------------------------------
+
+
+class TestToolCommand(unittest.TestCase):
+    """`ppcat run --plugin x` never exercised the plugin: the demo script model
+    does not pick the new tool, so the README's verification advice proved
+    nothing. `ppcat tool` runs the tool through the real registry instead."""
+
+    def test_a_builtin_tool_runs_and_prints_its_result(self) -> None:
+        import pathlib
+        import subprocess
+        import sys
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        workspace = _tmpdir()
+        (workspace / "hello.txt").write_text("hi there", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-m", "ppcat.cli", "tool", "read_file",
+             "--args", '{"path": "hello.txt"}'],
+            cwd=str(workspace), capture_output=True, text=True,
+            env={**__import__("os").environ, "PYTHONPATH": str(root)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("hi there", proc.stdout)
+
+    def test_an_unknown_tool_exits_non_zero_and_lists_the_alternatives(self) -> None:
+        import pathlib
+        import subprocess
+        import sys
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [sys.executable, "-m", "ppcat.cli", "tool", "no_such_tool"],
+            cwd=str(_tmpdir()), capture_output=True, text=True,
+            env={**__import__("os").environ, "PYTHONPATH": str(root)},
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("available:", proc.stderr)
+
+    def test_bad_json_arguments_are_rejected_clearly(self) -> None:
+        import pathlib
+        import subprocess
+        import sys
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [sys.executable, "-m", "ppcat.cli", "tool", "read_file", "--args", "{not json"],
+            cwd=str(_tmpdir()), capture_output=True, text=True,
+            env={**__import__("os").environ, "PYTHONPATH": str(root)},
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("must be JSON", proc.stderr)
+
+
 # --- 11t. the README's numbers must be true --------------------------------
 
 
@@ -2785,6 +2839,41 @@ class TestDocumentedNumbers(unittest.TestCase):
             stated, actual,
             f"README says {stated} tests, the file defines {actual}",
         )
+
+
+    def test_contributing_test_count_matches_too(self) -> None:
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        source = (root / "tests" / "test_agentkit.py").read_text(encoding="utf-8")
+        contributing = (root / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        actual = len(re.findall(r"^\s+def test_", source, re.M))
+        for match in re.finditer(r"([\d]+) 个测试", contributing):
+            self.assertEqual(
+                int(match.group(1)), actual,
+                f"CONTRIBUTING says {match.group(1)} tests, the file defines {actual}",
+            )
+
+    def test_event_count_in_docs_matches_events_py(self) -> None:
+        """`8 种事件` survived two audits because nothing checked it."""
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        events_py = (root / "ppcat" / "events.py").read_text(encoding="utf-8")
+        actual = len(re.findall(r'^[A-Z_]+ = "', events_py, re.M))
+        self.assertGreater(actual, 0)
+        for name in ("protocol/CHANGELOG.md", "protocol/README.md", "README.md"):
+            path = root / name
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"([\d]+) 种事件", text):
+                self.assertEqual(
+                    int(match.group(1)), actual,
+                    f"{name} says {match.group(1)} event kinds, events.py defines {actual}",
+                )
 
 
 # --- 11s. one writer per session -------------------------------------------
