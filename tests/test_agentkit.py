@@ -1980,6 +1980,31 @@ class TestPortability(unittest.TestCase):
         ]
         self.assertEqual(missing, [])
 
+    def test_no_runtime_pep604_unions(self) -> None:
+        """`Chunk = A | B` at module level runs at import time and needs 3.10+.
+
+        This is the exact bug CI on Python 3.9 caught: `from __future__ import
+        annotations` covers annotations only, not assignments. Function
+        signatures are fine, so this checks module-level *values* via the AST
+        instead of grepping text.
+        """
+        import ast
+        import pathlib
+
+        root = pathlib.Path(__import__("ppcat").__file__).parent
+        offenders = []
+        for path in sorted(root.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in tree.body:
+                value = getattr(node, "value", None)
+                if value is None:
+                    continue
+                for sub in ast.walk(value):
+                    if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                        offenders.append(f"{path.name}:{node.lineno}")
+                        break
+        self.assertEqual(offenders, [], "module-level `A | B` needs Python 3.10+ at import time")
+
     def test_runtime_uses_no_310_only_syntax(self) -> None:
         """match / isinstance(x, A | B) / dataclass(slots=True) would break 3.9."""
         import pathlib

@@ -23,7 +23,7 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Protocol
+from typing import Any, Union, Iterator, Protocol
 
 
 class ProviderError(Exception):
@@ -54,7 +54,10 @@ class Done:
     usage: Usage = field(default_factory=Usage)
 
 
-Chunk = TextDelta | ToolCallComplete | Done
+# typing.Union, not `A | B`: a module-level assignment is evaluated at import
+# time, where PEP 604 needs Python 3.10+. `from __future__ import annotations`
+# only covers annotations, not statements like this one.
+Chunk = Union[TextDelta, ToolCallComplete, Done]
 
 
 class Provider(Protocol):

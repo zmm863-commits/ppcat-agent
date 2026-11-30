@@ -16,7 +16,7 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from .budget import Compactor, estimate_tokens
 from .events import (
@@ -103,7 +103,7 @@ def repair_prompt(outcome: CheckOutcome) -> str:
         "---\n"
         "请修复后重新提交。只改必要的地方，不要重写整个文件。"
     )
-Summarizer = Callable[[list[dict[str, Any]]], str | None]
+Summarizer = Callable[[list[dict[str, Any]]], Optional[str]]
 
 SUMMARY_SYSTEM = (
     "You compress conversation history for another model that will continue the "
