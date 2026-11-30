@@ -67,9 +67,29 @@ class TestKernelPortability(unittest.TestCase):
     a `requests` or `rich` dependency in month three.
     """
 
+    @staticmethod
+    def _stdlib_names() -> set[str]:
+        """Standard library module names on any supported interpreter.
+
+        `sys.stdlib_module_names` only exists from 3.10, and this suite runs on
+        3.9 too -- so fall back to listing the stdlib directory, which is what
+        that attribute was built from anyway.
+        """
+        names = set(getattr(sys, "stdlib_module_names", ()))
+        if names:
+            return names
+        import sysconfig
+
+        stdlib = pathlib.Path(sysconfig.get_paths()["stdlib"])
+        names = {p.stem for p in stdlib.glob("*.py")}
+        names |= {p.name for p in stdlib.iterdir() if p.is_dir() and not p.name.startswith("_")}
+        names |= set(sys.builtin_module_names)
+        names |= {"__future__", "typing_extensions"}
+        return names
+
     def test_kernel_imports_stdlib_only(self) -> None:
         package_dir = Path(__file__).resolve().parents[1] / "ppcat"
-        allowed = set(sys.stdlib_module_names)
+        allowed = self._stdlib_names()
         violations: list[str] = []
         for name in KERNEL_MODULES:
             path = package_dir / name
