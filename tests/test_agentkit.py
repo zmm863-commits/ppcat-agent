@@ -2733,6 +2733,48 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11v. the program must survive a non-UTF-8 console ---------------------
+
+
+class TestConsoleEncoding(unittest.TestCase):
+    """Windows CI caught this: the console codepage cannot encode Chinese, so
+    the first print() raised UnicodeEncodeError and three tests died. Nothing on
+    Linux would ever show it."""
+
+    def test_chinese_output_survives_a_latin1_console(self) -> None:
+        import pathlib
+        import subprocess
+        import sys
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r)\n"
+             "from ppcat.plat import use_utf8_output\n"
+             "use_utf8_output()\n"
+             "print('中文可以打出来')\n" % str(root)],
+            capture_output=True, text=True,
+            env={**__import__("os").environ, "PYTHONIOENCODING": "latin-1"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("中文可以打出来", proc.stdout)
+
+    def test_the_cli_runs_under_a_latin1_console(self) -> None:
+        """End to end: a real subcommand, not just the helper."""
+        import pathlib
+        import subprocess
+        import sys
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [sys.executable, "-m", "ppcat.cli", "doctor"],
+            cwd=str(root), capture_output=True, text=True,
+            env={**__import__("os").environ, "PYTHONIOENCODING": "latin-1",
+                 "PYTHONPATH": str(root)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+
+
 # --- 11u. one tool, one command, no model ----------------------------------
 
 

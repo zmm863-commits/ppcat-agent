@@ -128,6 +128,24 @@ def _preferred_encoding() -> str:
         return ""
 
 
+def use_utf8_output() -> None:
+    """Make stdout/stderr able to carry non-ASCII text on Windows.
+
+    The Windows console defaults to a codepage (cp1252, cp936...) that cannot
+    encode most of this program's output, which is in Chinese: every `print()`
+    then dies with UnicodeEncodeError. `errors="replace"` is deliberate -- a
+    mojibake character is a cosmetic problem, a traceback is a crash.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 class LockUnavailable(Exception):
     """The filesystem cannot lock. Different from "someone else holds it"."""
 

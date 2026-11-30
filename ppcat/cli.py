@@ -42,6 +42,7 @@ from .pluginpkg import (
 )
 from .modelsettings import ModelSettings, from_namespace as settings_from_args
 from .hooks import Policy, stdin_approver
+from .plat import use_utf8_output
 from .plugins import PluginContext, describe as describe_plugins, load_plugins
 from .loop import Agent, CheckSpec, new_session, register_skill_tool
 from .log import LogError, SessionLog, read_events, render
@@ -866,6 +867,9 @@ def apply_defaults(parser: argparse.ArgumentParser, defaults: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Before anything prints: the Windows console codepage cannot encode the
+    # Chinese output and would raise UnicodeEncodeError on the first line.
+    use_utf8_output()
     argv = list(sys.argv[1:] if argv is None else argv)
 
     # Phase 1: locate the config, so its values can become argparse defaults.
