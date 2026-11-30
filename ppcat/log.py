@@ -47,6 +47,38 @@ class SessionLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._events: list[Event] = list(events or [])
         self._fh = open(self.path, "a", encoding="utf-8")
+        self._locked = False
+        self._take_lock()
+
+    def _take_lock(self) -> None:
+        """Claim this session for writing.
+
+        Two processes appending to one JSONL both start from the last seq they
+        read, so the file ends up with duplicate seq numbers and the session
+        becomes unloadable. Failing here, loudly and immediately, is the only
+        honest option: silently interleaving writes corrupts history.
+        """
+        from .plat import LockBusy, LockUnavailable, lock_file
+
+        try:
+            lock_file(self._fh)
+            self._locked = True
+        except LockBusy as exc:
+            self._fh.close()
+            raise LogError(
+                f"{self.path} is being written by another process ({exc}).\n"
+                f"  Two writers would duplicate seq numbers and make the session "
+                f"unloadable. Wait for the other run to finish, or work on a "
+                f"different session."
+            ) from exc
+        except LockUnavailable:
+            # Some network filesystems cannot lock. Losing the guarantee is
+            # better than refusing to run, but the user deserves to know.
+            print(
+                f"[warn] {self.path}: this filesystem cannot lock files; "
+                f"concurrent writers are not protected",
+                file=__import__("sys").stderr,
+            )
 
     # -- construction -------------------------------------------------------
 
@@ -83,6 +115,11 @@ class SessionLog:
 
     def close(self) -> None:
         if not self._fh.closed:
+            if self._locked:
+                from .plat import unlock_file
+
+                unlock_file(self._fh)
+                self._locked = False
             self._fh.close()
 
     def __enter__(self) -> "SessionLog":

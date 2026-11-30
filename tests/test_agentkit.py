@@ -2733,6 +2733,84 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11s. one writer per session -------------------------------------------
+
+
+class TestSessionLock(unittest.TestCase):
+    """Two writers used to interleave appends, duplicate seq, and leave a
+    session that could not be loaded at all."""
+
+    def test_a_second_handle_is_refused(self) -> None:
+        import pathlib
+        import tempfile
+
+        from ppcat.log import LogError, SessionLog
+        from ppcat.loop import new_session
+
+        path = pathlib.Path(tempfile.mkdtemp()) / "s.jsonl"
+        first = new_session(path, persona="p", model="t")
+        self.addCleanup(first.close)
+        with self.assertRaises(LogError) as ctx:
+            SessionLog.load(path)
+        self.assertIn("another process", str(ctx.exception))
+
+    def test_reopening_after_close_works(self) -> None:
+        import pathlib
+        import tempfile
+
+        from ppcat.log import SessionLog
+        from ppcat.loop import new_session
+
+        path = pathlib.Path(tempfile.mkdtemp()) / "s.jsonl"
+        first = new_session(path, persona="p", model="t")
+        first.close()
+        again = SessionLog.load(path)
+        self.addCleanup(again.close)
+        self.assertEqual(len(again.events), 1)
+
+    def test_another_process_is_refused_while_the_lock_is_held(self) -> None:
+        """Deterministic version of the concurrency case.
+
+        Racing three writers depends on scheduling: if they happen to run one
+        after another they all succeed and prove nothing. Holding the lock in
+        the parent and requiring every child to be refused tests the actual
+        guarantee. Then, with the parent closed, a child must succeed.
+        """
+        import pathlib
+        import subprocess
+        import sys
+        import tempfile
+
+        from ppcat.log import read_events
+        from ppcat.loop import new_session
+
+        path = pathlib.Path(tempfile.mkdtemp()) / "s.jsonl"
+        parent = new_session(path, persona="p", model="t")
+
+        child = (
+            "import sys; sys.path.insert(0, %r)\n"
+            "from ppcat.log import SessionLog, LogError\n"
+            "try:\n"
+            "    log = SessionLog.load(%r)\n"
+            "    log.append('user.message', {'text': 'child'})\n"
+            "    log.close(); print('WROTE')\n"
+            "except LogError:\n"
+            "    print('REFUSED')\n"
+        ) % (str(pathlib.Path(__file__).resolve().parents[1]), str(path))
+
+        def run_child() -> str:
+            proc = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True)
+            return proc.stdout.strip() or proc.stderr.strip()[:60]
+
+        refused = [run_child() for _ in range(3)]
+        self.assertEqual(refused, ["REFUSED"] * 3, "every child must be refused while held")
+
+        parent.close()
+        self.assertEqual(run_child(), "WROTE", "the lock must be reusable once released")
+        seqs = [e.seq for e in read_events(path)]
+        self.assertEqual(seqs, list(range(1, len(seqs) + 1)), "seq must stay contiguous")
+
+
 # --- 11r. audit findings, each with the failure it prevents -----------------
 
 

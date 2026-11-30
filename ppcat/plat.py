@@ -21,6 +21,7 @@ failing silently.
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
@@ -125,6 +126,56 @@ def _preferred_encoding() -> str:
         return locale.getpreferredencoding(False) or ""
     except Exception:  # noqa: BLE001 - locale can be broken in containers
         return ""
+
+
+class LockUnavailable(Exception):
+    """The filesystem cannot lock. Different from "someone else holds it"."""
+
+
+class LockBusy(Exception):
+    """Another process (or another handle) already holds the lock."""
+
+
+def lock_file(handle) -> None:
+    """Take a non-blocking exclusive lock on an open file handle.
+
+    Raises LockBusy when someone else holds it, LockUnavailable when the
+    filesystem cannot lock at all (some network mounts cannot). The two are
+    deliberately distinct: the first is a real conflict the user must resolve,
+    the second must not stop the program.
+    """
+    try:
+        if WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError as exc:  # pragma: no cover - exotic platforms
+        raise LockUnavailable(str(exc)) from exc
+    except OSError as exc:
+        if getattr(exc, "errno", None) in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise LockBusy(str(exc)) from exc
+        raise LockUnavailable(str(exc)) from exc
+
+
+def unlock_file(handle) -> None:
+    try:
+        if WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except (ImportError, OSError):
+        # Releasing a lock we may not hold is not worth bothering the user.
+        pass
 
 
 def set_private_perms(path: Path) -> tuple[bool, str]:

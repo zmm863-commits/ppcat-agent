@@ -43,7 +43,7 @@ from .modelsettings import ModelSettings, from_namespace as settings_from_args
 from .hooks import Policy, stdin_approver
 from .plugins import PluginContext, describe as describe_plugins, load_plugins
 from .loop import Agent, CheckSpec, new_session, register_skill_tool
-from .log import SessionLog, read_events, render
+from .log import LogError, SessionLog, read_events, render
 from .provider import DemoProvider, MockProvider, OpenAICompatProvider, Provider, Turn
 from .retry import RetryingProvider
 from .skills import SkillRegistry, build_system_prompt
@@ -511,7 +511,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
     skills = _load_skills(args)
     log_path = Path(args.log)
-    log = SessionLog.load(log_path)
+    try:
+        log = SessionLog.load(log_path)
+    except LogError as exc:
+        # A held lock is a normal situation (the web shell keeps its sessions
+        # open), not a crash: report it as a result and exit non-zero.
+        print(f"[error] {exc}", file=sys.stderr)
+        return 4
     if not log.events:
         print(f"[error] empty log: {log_path}", file=sys.stderr)
         return 1
