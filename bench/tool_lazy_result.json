@@ -1,0 +1,104 @@
+{
+  "rows": [
+    {
+      "tools": 2,
+      "eager": 481,
+      "lazy_catalog": 408,
+      "lazy_labels": 357,
+      "lazy_names_only": 340,
+      "lazy_after_two": 608,
+      "eager_two_steps": 962,
+      "lazy_two_steps": 1573,
+      "two_step_saving_pct": -63.5
+    },
+    {
+      "tools": 4,
+      "eager": 691,
+      "lazy_catalog": 435,
+      "lazy_labels": 379,
+      "lazy_names_only": 347,
+      "lazy_after_two": 630,
+      "eager_two_steps": 1382,
+      "lazy_two_steps": 1639,
+      "two_step_saving_pct": -18.6
+    },
+    {
+      "tools": 6,
+      "eager": 942,
+      "lazy_catalog": 462,
+      "lazy_labels": 402,
+      "lazy_names_only": 354,
+      "lazy_after_two": 653,
+      "eager_two_steps": 1884,
+      "lazy_two_steps": 1708,
+      "two_step_saving_pct": 9.3
+    },
+    {
+      "tools": 8,
+      "eager": 1152,
+      "lazy_catalog": 489,
+      "lazy_labels": 424,
+      "lazy_names_only": 361,
+      "lazy_after_two": 675,
+      "eager_two_steps": 2304,
+      "lazy_two_steps": 1774,
+      "two_step_saving_pct": 23.0
+    },
+    {
+      "tools": 12,
+      "eager": 1613,
+      "lazy_catalog": 543,
+      "lazy_labels": 469,
+      "lazy_names_only": 374,
+      "lazy_after_two": 720,
+      "eager_two_steps": 3226,
+      "lazy_two_steps": 1909,
+      "two_step_saving_pct": 40.8
+    },
+    {
+      "tools": 16,
+      "eager": 2074,
+      "lazy_catalog": 597,
+      "lazy_labels": 514,
+      "lazy_names_only": 388,
+      "lazy_after_two": 764,
+      "eager_two_steps": 4148,
+      "lazy_two_steps": 2042,
+      "two_step_saving_pct": 50.8
+    },
+    {
+      "tools": 24,
+      "eager": 2995,
+      "lazy_catalog": 705,
+      "lazy_labels": 603,
+      "lazy_names_only": 415,
+      "lazy_after_two": 854,
+      "eager_two_steps": 5990,
+      "lazy_two_steps": 2311,
+      "two_step_saving_pct": 61.4
+    },
+    {
+      "tools": 32,
+      "eager": 3917,
+      "lazy_catalog": 813,
+      "lazy_labels": 692,
+      "lazy_names_only": 442,
+      "lazy_after_two": 943,
+      "eager_two_steps": 7834,
+      "lazy_two_steps": 2578,
+      "two_step_saving_pct": 67.1
+    },
+    {
+      "tools": 48,
+      "eager": 5761,
+      "lazy_catalog": 1030,
+      "lazy_labels": 871,
+      "lazy_names_only": 496,
+      "lazy_after_two": 1122,
+      "eager_two_steps": 11522,
+      "lazy_two_steps": 3115,
+      "two_step_saving_pct": 73.0
+    }
+  ],
+  "crossover_tools": 6
+}

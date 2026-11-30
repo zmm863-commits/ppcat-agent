@@ -1,0 +1,9 @@
+[plugin]
+name = "quicknote"
+version = "0.1.0"
+description = "在侧栏加一个「速记」面板：写两句话，一键存成工作区里的 Markdown 文件。"
+author = "泡泡猫"
+entry = "plugin.py"
+min_ppcat = "0.2.0"
+ui = "panel.html"
+permissions = []

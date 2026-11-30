@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/
+.venv/
+venv/
+.agentkit/
+.ppcat/
+*.log
+
+# 协议住在自己的仓库：https://github.com/zmm863-commits/agentlog
+protocol/

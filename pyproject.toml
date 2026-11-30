@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ppcat-agent"
+version = "0.2.0"
+description = "ppcat agent — a minimal, dependency-free agent kernel: log-first, skills on demand, verified completion."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+license-files = ["LICENSE"]
+keywords = ["agent", "llm", "harness", "log", "replay"]
+classifiers = [
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "License :: OSI Approved :: MIT License",
+  "Environment :: Console",
+]
+dependencies = []
+
+[project.scripts]
+ppcat = "ppcat.cli:main"
+
+[tool.setuptools]
+packages = ["ppcat"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+ppcat = ["webui.html"]

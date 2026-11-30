@@ -1,0 +1,57 @@
+============================================================================
+  使用记录 · 7 个会话
+============================================================================
+  轮次 12   步 26   工具调用 19   失败 0   压缩 8   重试 5
+  prompt 23,029   completion 1,352   成本 $0.0079  (按 $0.28/M 输入, $1.1/M 输出)
+
+  会话                           轮   步   工具   失败   压缩    prompt      最贵步
+  20261124-032048-0.jsonl      3   7    4    0    5     6,375    1,031
+  20261124-032211-0.jsonl      4   8    4    0    0     9,001    1,352
+  20261124-032239-0.jsonl      1   2    2    0    3     1,452      812
+  20261128-064621.jsonl        1   3    2    0    0     1,961      797
+  20261128-064645.jsonl        1   2    1    0    0     1,309      700
+  20261128-064829.jsonl        1   2    2    0    0     1,396      784
+  20261128-064841.jsonl        1   2    4    0    0     1,535      904
+
+  哪一步最贵
+    20261124-032211-0.json seq 20     1,352 tokens  占总量   5.9%  工具 0
+    20261124-032211-0.json seq 17     1,326 tokens  占总量   5.8%  工具 0
+    20261124-032211-0.json seq 15     1,233 tokens  占总量   5.4%  工具 1
+    20261124-032211-0.json seq 12     1,203 tokens  占总量   5.2%  工具 0
+    20261124-032211-0.json seq 10     1,089 tokens  占总量   4.7%  工具 1
+
+  压缩触发情况
+    20261124-032048-0.json     259 →     259   WARNING: still 259 tokens over limit 256; remaining content is the current turn and cannot be dropped
+    20261124-032048-0.json     313 →     313   WARNING: still 313 tokens over limit 256; remaining content is the current turn and cannot be dropped
+    20261124-032048-0.json     360 →     200   C: dropped 6 oldest messages
+    20261124-032048-0.json     315 →     205   C: dropped 4 oldest messages
+    20261124-032048-0.json     267 →     267   WARNING: still 267 tokens over limit 256; remaining content is the current turn and cannot be dropped
+    20261124-032239-0.json     706 →     706   WARNING: still 706 tokens over limit 700; remaining content is the current turn and cannot be dropped
+   其中工具 schema 固定占 601 (85%)
+    20261124-032239-0.json     818 →     818   WARNING: still 818 tokens over limit 700; remaining content is the current turn and cannot be dropped
+   其中工具 schema 固定占 601 (73%)
+    20261124-032239-0.json     890 →     709   C: dropped 5 oldest messages; WARNING: still 709 tokens over limit 700; remaining content is the current turn and cannot be dropped
+   其中工具 schema 固定占 601 (68%)
+
+  工具并行度（一步里发几个调用；多=少往返）
+    平均每步 1.36 个调用；3 步是并行的；单步最多 4 个
+    20261124-032048-0.json 调用 4  步数 7  每步 0.57  并行步 0
+    20261124-032211-0.json 调用 4  步数 8  每步 0.50  并行步 0
+    20261124-032239-0.json 调用 2  步数 2  每步 1.00  并行步 1
+    20261128-064621.jsonl  调用 2  步数 3  每步 0.67  并行步 0
+    20261128-064645.jsonl  调用 1  步数 2  每步 0.50  并行步 0
+    20261128-064829.jsonl  调用 2  步数 2  每步 1.00  并行步 1
+    20261128-064841.jsonl  调用 4  步数 2  每步 2.00  并行步 1
+
+  工具失败
+    没有失败
+
+  轮次结束原因
+    stop            12
+
+  重试 5 次 —— 这部分时间和成本是被掩盖的，报告里要显式看见它
+
+  错误
+    20261124-032239-0.json [provider] HTTP 429 from https://api.agnes-ai.cn/v1: {"error":{"code":"","message":"您已达到免费用户的 API 速率限制。升级 Token Plan 即可解锁更高限额，继续不间断
+
+============================================================================

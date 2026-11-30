@@ -1,0 +1,309 @@
+"""The session log.
+
+This is module #1 in the README's decomposition, and it is #1 for a reason:
+every later decision (compaction, replay, resume, debugging a bad turn) is
+either easy or impossible depending on whether a request can be rebuilt from
+this file alone.
+
+Invariants this file enforces
+-----------------------------
+1. Append-only, monotonic `seq`, one JSON object per line.
+2. `messages()` is the ONLY way to produce model input. There is no other
+   code path that assembles a request, so replay and live execution cannot
+   diverge.
+3. A tool call is recorded durably (inside `assistant.message`) BEFORE the
+   tool runs. Therefore `pending_tool_calls()` after a crash is exactly the
+   set of calls whose result never landed -- that is what `resume` re-runs.
+"""
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Iterable
+
+from .events import (
+    ASSISTANT_MESSAGE,
+    COMPACTION,
+    LOOP_END,
+    SESSION_START,
+    TOOL_RESULT,
+    USER_MESSAGE,
+    Event,
+    now,
+)
+
+
+class LogError(Exception):
+    pass
+
+
+class SessionLog:
+    """Write side. One instance per session; appends and fsyncs on demand."""
+
+    def __init__(self, path: Path, events: list[Event] | None = None):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._events: list[Event] = list(events or [])
+        self._fh = open(self.path, "a", encoding="utf-8")
+
+    # -- construction -------------------------------------------------------
+
+    @classmethod
+    def create(cls, path: Path, system_prompt: str, model: str) -> "SessionLog":
+        """Fresh session: the first event carries everything a rebuild needs."""
+        log = cls(path)
+        log.append(SESSION_START, {"system": system_prompt, "model": model})
+        return log
+
+    @classmethod
+    def load(cls, path: Path) -> "SessionLog":
+        return cls(path, read_events(Path(path)))
+
+    # -- access -------------------------------------------------------------
+
+    @property
+    def events(self) -> list[Event]:
+        return list(self._events)
+
+    def append(self, kind: str, data: dict[str, Any], durable: bool = False) -> Event:
+        seq = self._events[-1].seq + 1 if self._events else 1
+        event = Event(seq=seq, ts=now(), kind=kind, data=data)
+        line = json.dumps(event.to_dict(), ensure_ascii=False)
+        self._fh.write(line + "\n")
+        self._fh.flush()
+        if durable:
+            # Durable = survives the next line of code being `os._exit()`.
+            import os
+
+            os.fsync(self._fh.fileno())
+        self._events.append(event)
+        return event
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()
+
+    def __enter__(self) -> "SessionLog":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # -- the one true request builder --------------------------------------
+
+    def system_prompt(self) -> str:
+        for event in self._events:
+            if event.kind == SESSION_START:
+                return str(event.data.get("system") or "")
+        return ""
+
+    def messages(self) -> list[dict[str, Any]]:
+        """Rebuild model input from the log. Live runs and replay both use this."""
+        return self._messages(self._events)
+
+    def messages_at(self, seq: int) -> list[dict[str, Any]]:
+        """The request as it was assembled just before event `seq`.
+
+        This is what makes per-step cost auditable: replay any single request
+        from history instead of only knowing the session total.
+        """
+        return self._messages([e for e in self._events if e.seq < seq])
+
+    def _messages(self, events: list["Event"]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        system = self.system_prompt()
+        if system:
+            out.append({"role": "system", "content": system})
+
+        # A tool result may only be emitted next to a call that has one: an
+        # assistant tool_calls block with no matching tool message is rejected
+        # by every provider, so unresolved calls are held back entirely.
+        results: dict[str, str] = {}
+        for event in events:
+            if event.kind == TOOL_RESULT:
+                results[str(event.data.get("call_id") or "")] = str(
+                    event.data.get("content") or ""
+                )
+
+        for event in events:
+            if event.kind == USER_MESSAGE:
+                out.append({"role": "user", "content": str(event.data.get("text") or "")})
+                continue
+            if event.kind != ASSISTANT_MESSAGE:
+                continue
+            text = str(event.data.get("text") or "")
+            recorded = list(event.data.get("tool_calls") or [])
+            # An assistant turn with an unresolved call is INCOMPLETE, not
+            # history: the loop will resume it. Holding back the whole entry
+            # (text included) keeps requests unambiguous -- and stops a
+            # silently rewritten history from confusing the next model call.
+            if any(str(c.get("id") or "") not in results for c in recorded):
+                continue
+            calls = [c for c in recorded if str(c.get("id") or "") in results]
+            entry: dict[str, Any] = {"role": "assistant", "content": text}
+            if calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {
+                            "name": call["name"],
+                            "arguments": json.dumps(
+                                call.get("arguments") or {}, ensure_ascii=False
+                            ),
+                        },
+                    }
+                    for call in calls
+                ]
+            if text or calls:
+                out.append(entry)
+            for call in calls:
+                out.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": results[call["id"]],
+                    }
+                )
+        out = self._apply_compactions(out, events)
+        return out
+
+    def _apply_compactions(
+        self, messages: list[dict[str, Any]], events: list["Event"]
+    ) -> list[dict[str, Any]]:
+        """Fold logged summaries back in.
+
+        Without this, every request after a compaction would ask the model for
+        the same summary again -- paying twice for one history, and letting two
+        replays of one session produce two different requests.
+        """
+        for event in events:
+            if event.kind != COMPACTION:
+                continue
+            covered = int(event.data.get("covered_prefix") or 0)
+            if covered <= 0:
+                continue
+            head = 1 if messages and messages[0].get("role") == "system" else 0
+            if len(messages) < head + covered:
+                continue
+            replacement = event.data.get("summary_message")
+            keep = [dict(replacement)] if replacement else []
+            messages = messages[:head] + keep + messages[head + covered :]
+        return messages
+
+    def pending_tool_calls(self) -> list[dict[str, Any]]:
+        """Tool calls that were recorded but whose result never landed."""
+        recorded: list[dict[str, Any]] = []
+        answered: set[str] = set()
+        for event in self._events:
+            if event.kind == ASSISTANT_MESSAGE:
+                recorded.extend(event.data.get("tool_calls") or [])
+            elif event.kind == TOOL_RESULT:
+                answered.add(str(event.data.get("call_id") or ""))
+        return [call for call in recorded if str(call.get("id") or "") not in answered]
+
+    def user_messages(self) -> list[str]:
+        return [
+            str(e.data.get("text") or "")
+            for e in self._events
+            if e.kind == USER_MESSAGE
+        ]
+
+    def last_end(self) -> dict[str, Any] | None:
+        for event in reversed(self._events):
+            if event.kind == LOOP_END:
+                return dict(event.data)
+        return None
+
+
+def read_events(path: Path) -> list[Event]:
+    if not path.exists():
+        raise LogError(f"session log not found: {path}")
+    events: list[Event] = []
+    with open(path, encoding="utf-8") as fh:
+        unknown: list[dict] = []
+        for lineno, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError as exc:
+                # A crash mid-write leaves one truncated tail line. Dropping it
+                # is correct and is exactly why we fsync tool results.
+                if lineno == _last_line_number(path):
+                    break
+                raise LogError(f"{path}:{lineno}: corrupt event: {exc}") from exc
+            try:
+                events.append(Event.from_dict(raw))
+            except ValueError:
+                # Forward compatibility: a newer writer may emit kinds this
+                # reader does not know. Skipping beats refusing to open the
+                # session -- but a malformed LINE is still an error, above.
+                # (Seq contiguity is checked against what we kept, so a skipped
+                # kind must still occupy its number; see _renumber below.)
+                unknown.append(raw)
+    if unknown:
+        # Keep the numbering honest: if we skip events, seq would look broken.
+        events = _restore_seq(events)
+    seqs = [e.seq for e in events]
+    if seqs != sorted(seqs) or (seqs and seqs != list(range(1, len(seqs) + 1))):
+        raise LogError(f"{path}: seq is not contiguous from 1")
+    return events
+
+
+def _restore_seq(events: list[Event]) -> list[Event]:
+    """Re-number from the file order when unknown kinds were skipped.
+
+    The log's seq is positional, so dropping a kind must not look like a gap.
+    """
+    for index, event in enumerate(events, 1):
+        event.seq = index
+    return events
+
+
+def _last_line_number(path: Path) -> int:
+    with open(path, "rb") as fh:
+        return fh.read().count(b"\n") + 1
+
+
+def render(events: Iterable[Event], limit: int = 400) -> str:
+    """Human-readable dump, used by `cli replay` and by tests."""
+    lines: list[str] = []
+    for event in events:
+        data = event.data
+        kind = event.kind
+        if kind == SESSION_START:
+            body = f"model={data.get('model')} system={_clip(data.get('system'), 120)}"
+        elif kind == USER_MESSAGE:
+            body = _clip(data.get("text"), limit)
+        elif kind == ASSISTANT_MESSAGE:
+            text = _clip(data.get("text"), limit)
+            calls = data.get("tool_calls") or []
+            names = ", ".join(f"{c.get('name')}({_clip(c.get('arguments'), 80)})" for c in calls)
+            body = text + (f"  [tools: {names}]" if names else "")
+        elif kind == TOOL_RESULT:
+            flag = " ERROR" if data.get("is_error") else ""
+            trunc = " (truncated)" if data.get("truncated") else ""
+            body = f"{data.get('name')}{flag}{trunc}: {_clip(data.get('content'), limit)}"
+        elif kind == COMPACTION:
+            body = (
+                f"tokens {data.get('before_tokens')} -> {data.get('after_tokens')}; "
+                f"actions={data.get('actions')}"
+            )
+        elif kind == LOOP_END:
+            body = f"reason={data.get('reason')} steps={data.get('steps')}"
+        else:
+            body = _clip(data, limit)
+        lines.append(f"{event.seq:>4} {event.ts[11:19] if len(event.ts) >= 19 else '':<8} {kind:<18} {body}")
+    return "\n".join(lines)
+
+
+def _clip(value: Any, limit: int | None) -> str:
+    text = "" if value is None else str(value)
+    text = " ".join(text.split())
+    if limit is not None and len(text) > limit:
+        return text[: limit - 1] + "…"
+    return text

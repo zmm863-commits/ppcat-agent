@@ -1,0 +1,48 @@
+{
+  "skills": 40,
+  "chars_per_skill": 3000,
+  "turns": 10,
+  "catalog_chars": 2851,
+  "full_chars": 123138,
+  "full": {
+    "mode": "full",
+    "system_tokens": 76646,
+    "per_turn": [
+      154552,
+      154656,
+      154760,
+      154864,
+      154968,
+      155072,
+      155176,
+      155280,
+      155384,
+      155488
+    ],
+    "total": 1550200,
+    "first_turn": 154552,
+    "steady_turn": 155488
+  },
+  "catalog": {
+    "mode": "catalog",
+    "system_tokens": 827,
+    "per_turn": [
+      8914,
+      7338,
+      7442,
+      7546,
+      7650,
+      7754,
+      7858,
+      7962,
+      8066,
+      8170
+    ],
+    "total": 78700,
+    "first_turn": 8914,
+    "steady_turn": 8170
+  },
+  "saved_prompt_tokens": 1471500,
+  "saved_pct": 94.9,
+  "ratio": 19.7
+}

@@ -1,0 +1,534 @@
+"""Tools: schema, dispatch, result capping.
+
+Three separations that are worth getting right on day one:
+
+1. The schema (`Tool.schema()`) is model-facing text; the function is code.
+   Never derive one from the other by introspection at call time -- a
+   parameter rename would silently change the prompt.
+2. Results are capped. A tool that returns 2 MB does not "work"; it destroys
+   the context window and the session dies two turns later, far from the cause.
+3. A failing tool produces a RESULT, not an exception. The loop must always be
+   able to tell the model "that failed, here is why" and continue.
+"""
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_MAX_OUTPUT = 6000
+DEFAULT_TIMEOUT_S = 30.0
+
+
+def truncate(text: str, limit: int) -> tuple[str, bool]:
+    """Head/tail keep, middle dropped. The result never exceeds `limit`.
+
+    The marker length is subtracted first: a cap that the marker itself breaks
+    is not a cap, and you find that out at the worst possible moment -- when the
+    context is already full.
+    """
+    if limit <= 0 or len(text) <= limit:
+        return text, False
+    removed = len(text)  # provisional; recomputed once the marker size is known
+    marker = ""
+    for _ in range(3):  # converges in one pass; the loop is for the digit count
+        budget = max(0, limit - len(marker))
+        head = int(budget * 0.65)
+        tail = budget - head
+        removed = len(text) - head - tail
+        new_marker = f"\n\n...[{removed} chars elided by tool-output cap]...\n\n"
+        if len(new_marker) == len(marker):
+            marker = new_marker
+            break
+        marker = new_marker
+    budget = max(0, limit - len(marker))
+    head = int(budget * 0.65)
+    tail = budget - head
+    return text[:head] + marker + (text[-tail:] if tail else ""), True
+
+
+@dataclass
+class ToolResult:
+    call_id: str
+    name: str
+    content: str
+    is_error: bool = False
+    truncated: bool = False
+    duration_ms: int = 0
+
+    def as_event_data(self) -> dict[str, Any]:
+        return {
+            "call_id": self.call_id,
+            "name": self.name,
+            "content": self.content,
+            "is_error": self.is_error,
+            "truncated": self.truncated,
+            "duration_ms": self.duration_ms,
+        }
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    fn: Callable[..., Any]
+    max_output_chars: int = DEFAULT_MAX_OUTPUT
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    # A dormant tool costs nothing until it is mounted. The model cannot call
+    # it, and its schema is not sent -- but its one-line summary is, inside the
+    # loader tool's description.
+    mounted: bool = True
+
+    def schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+class ToolRegistry:
+    """Tools, some always available, some dormant until the model asks.
+
+    Why this exists: every tool schema is sent on EVERY request, and the
+    provider adds a function-calling frame per tool on top of the JSON text.
+    Six tools measured 601 tokens of fixed cost -- 85% of a 700-token budget,
+    before the model has read the question. Mounting tools on demand moves that
+    cost from "always" to "only when the task needs them", the same trade the
+    skill catalog makes for prose.
+    """
+
+    def __init__(self, max_parallel: int = 4, policy=None):
+        self._tools: dict[str, Tool] = {}
+        self.max_parallel = max_parallel
+        self.policy = policy          # hooks.Policy | None
+        self.before_hooks = []        # plugin hooks: fn(ToolCall) -> Verdict|str|None
+        self.after_hooks = []         # plugin hooks: fn(ToolResult) -> ToolResult|None
+        self.on_block = None          # callable(call, verdict) for the event stream
+
+    def add(self, tool: Tool) -> Tool:
+        if tool.name in self._tools:
+            raise ValueError(f"duplicate tool name: {tool.name}")
+        self._tools[tool.name] = tool
+        return tool
+
+    # -- dormancy -----------------------------------------------------------
+
+    def dormant(self) -> list[Tool]:
+        return [self._tools[name] for name in sorted(self._tools) if not self._tools[name].mounted]
+
+    def mount(self, names: list[str]) -> tuple[list[str], list[str]]:
+        """Mount by name. Returns (mounted_now, unknown_names)."""
+        mounted: list[str] = []
+        unknown: list[str] = []
+        for raw in names:
+            key = "-".join(str(raw).strip().lower().split())
+            tool = self._tools.get(key)
+            if tool is None:
+                unknown.append(str(raw))
+                continue
+            if not tool.mounted:
+                tool.mounted = True
+                mounted.append(tool.name)
+        return mounted, unknown
+
+    def mark_dormant(self, names: list[str] | None = None) -> None:
+        """Make tools dormant. `None` = everything currently registered."""
+        targets = self._tools.values() if names is None else (
+            self._tools[n] for n in names if n in self._tools
+        )
+        for tool in targets:
+            tool.mounted = False
+
+    def mount_all(self) -> None:
+        for tool in self._tools.values():
+            tool.mounted = True
+
+    def tool(
+        self,
+        name: str,
+        description: str,
+        parameters: dict[str, Any],
+        max_output_chars: int = DEFAULT_MAX_OUTPUT,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self.add(
+                Tool(
+                    name=name,
+                    description=description,
+                    parameters=parameters,
+                    fn=fn,
+                    max_output_chars=max_output_chars,
+                    timeout_s=timeout_s,
+                )
+            )
+            return fn
+
+        return register
+
+    def names(self) -> list[str]:
+        """Every registered name, mounted or not."""
+        return sorted(self._tools)
+
+    def mounted_names(self) -> list[str]:
+        return sorted(name for name, tool in self._tools.items() if tool.mounted)
+
+    def schema(self) -> list[dict[str, Any]]:
+        """Mounted tools only -- this is what goes on the wire."""
+        return [self._tools[name].schema() for name in self.mounted_names()]
+
+    def run(
+        self,
+        calls: list[dict[str, Any]],
+        cancel: "CancelToken | None" = None,
+    ) -> list[ToolResult]:
+        """Execute calls; never raises. Order of results matches order of calls."""
+        results: list[ToolResult | None] = [None] * len(calls)
+        runnable: list[int] = []
+        for i, call in enumerate(calls):
+            if cancel is not None and cancel.is_set():
+                results[i] = ToolResult(
+                    call_id=str(call.get("id") or f"call_{i}"),
+                    name=str(call.get("name") or "?"),
+                    content="cancelled before execution",
+                    is_error=True,
+                )
+            else:
+                runnable.append(i)
+
+        if runnable:
+            with ThreadPoolExecutor(max_workers=min(self.max_parallel, len(runnable))) as pool:
+                futures = {
+                    i: pool.submit(self._run_one, calls[i]) for i in runnable
+                }
+                for i, future in futures.items():
+                    results[i] = future.result()
+
+        return [r for r in results if r is not None]
+
+    def _judge(self, call) -> "Verdict":
+        from .hooks import Verdict
+
+        if self.policy is not None and self.policy.active:
+            verdict = self.policy.check(call)
+            if not verdict.allowed:
+                return verdict
+        for hook in self.before_hooks:
+            try:
+                outcome = hook(call)
+            except Exception:  # noqa: BLE001 - a broken hook must not block work
+                continue
+            if outcome is None:
+                continue
+            if isinstance(outcome, Verdict) and not outcome.allowed:
+                return outcome
+            if isinstance(outcome, str) and outcome:
+                return Verdict.deny(outcome)
+        return Verdict.allow()
+
+    def _apply_after(self, result: "ToolResult") -> "ToolResult":
+        for hook in self.after_hooks:
+            try:
+                updated = hook(result)
+            except Exception:  # noqa: BLE001
+                continue
+            if updated is not None:
+                result = updated
+        return result
+
+    def _run_one(self, call: dict[str, Any]) -> ToolResult:
+        import time
+
+        started = time.monotonic()
+        call_id = str(call.get("id") or "call_0")
+        name = str(call.get("name") or "")
+        arguments = call.get("arguments") or {}
+        if (self.policy is not None and self.policy.active) or self.before_hooks:
+            from .hooks import ToolCall, Verdict
+
+            verdict = self._judge(ToolCall(id=call_id, name=name, arguments=arguments))
+            if not verdict.allowed:
+                if self.on_block is not None:
+                    try:
+                        self.on_block({"name": name, "arguments": arguments,
+                                       "reason": verdict.reason,
+                                       "needs_approval": verdict.needs_approval})
+                    except Exception:  # noqa: BLE001 - a hook must not break the run
+                        pass
+                return ToolResult(
+                    call_id=call_id,
+                    name=name or "?",
+                    content=f"BLOCKED: {verdict.reason}",
+                    is_error=True,
+                )
+            if verdict.rewrite is not None:
+                arguments = verdict.rewrite
+
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolResult(
+                call_id=call_id,
+                name=name or "?",
+                content=f"ERROR: no such tool {name!r}. Available: {', '.join(self.names())}",
+                is_error=True,
+            )
+        if tool is not None and not tool.mounted:
+            return ToolResult(
+                call_id=call_id,
+                name=name,
+                content=(
+                    f"ERROR: tool {name!r} is registered but not mounted. Its schema is not "
+                    f"loaded, so it cannot run. Call load_tools with its name first."
+                ),
+                is_error=True,
+            )
+        if not isinstance(arguments, dict):
+            return ToolResult(
+                call_id=call_id,
+                name=name,
+                content=f"ERROR: arguments must be an object, got {type(arguments).__name__}",
+                is_error=True,
+            )
+        try:
+            value = tool.fn(**arguments)
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+            is_error = False
+        except TypeError as exc:
+            # Bad arguments from the model are the most common failure; report
+            # the schema back so the next attempt can succeed.
+            text = (
+                f"ERROR: bad arguments for {name}: {exc}\n"
+                f"expected schema: {json.dumps(tool.parameters, ensure_ascii=False)}"
+            )
+            is_error = True
+        except Exception as exc:  # noqa: BLE001 - a tool must never kill the loop
+            text = f"ERROR: {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}"
+            is_error = True
+
+        text, truncated = truncate(text, tool.max_output_chars)
+        result = ToolResult(
+            call_id=call_id,
+            name=name,
+            content=text,
+            is_error=is_error,
+            truncated=truncated,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return self._apply_after(result)
+
+
+# --- the built-in tool set -------------------------------------------------
+
+
+class CancelToken:
+    """Shared cancellation flag. Set from a signal handler, read by the loop."""
+
+    def __init__(self) -> None:
+        self._flag = False
+        self.reason = ""
+
+    def set(self, reason: str = "user") -> None:
+        self._flag = True
+        self.reason = reason
+
+    def is_set(self) -> bool:
+        return self._flag
+
+
+def _resolve_inside(root: Path, raw: str) -> Path:
+    candidate = (root / raw).resolve() if not os.path.isabs(raw) else Path(raw).resolve()
+    root = root.resolve()
+    if candidate != root and root not in candidate.parents:
+        raise PermissionError(f"path escapes workspace: {raw}")
+    return candidate
+
+
+def default_tools(
+    root: Path | str = ".",
+    lazy: bool = False,
+    core: tuple[str, ...] = (),
+) -> ToolRegistry:
+    """bash + read/write/list, confined to `root`. Deliberately small.
+
+    `lazy=True` registers everything as dormant except `core` and the loader, so
+    a request only pays for the schemas the model actually mounted. `core=()`
+    means nothing is available until the model calls `load_tools`, which is the
+    cheapest possible request shape.
+    """
+    root = Path(root).resolve()
+    registry = ToolRegistry()
+
+    registry.add(
+        Tool(
+            name="bash",
+            description=(
+                "Run a shell command in the workspace. Non-interactive, output capped. "
+                "Use it for inspection and for running tests."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {"command": {"type": "string", "description": "Shell command"}},
+                "required": ["command"],
+            },
+            fn=lambda command: _bash(root, command),
+            timeout_s=60.0,
+            max_output_chars=6000,
+        )
+    )
+
+    registry.add(
+        Tool(
+            name="read_file",
+            description="Read a UTF-8 text file. Returns at most `limit` lines.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer", "description": "1-based first line"},
+                    "limit": {"type": "integer", "description": "Max lines (default 200)"},
+                },
+                "required": ["path"],
+            },
+            fn=lambda path, offset=1, limit=200: _read(root, path, offset, limit),
+        )
+    )
+
+    registry.add(
+        Tool(
+            name="write_file",
+            description="Create or overwrite a UTF-8 text file.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+            fn=lambda path, content: _write(root, path, content),
+        )
+    )
+
+    registry.add(
+        Tool(
+            name="edit",
+            description=(
+                "Replace an exact string in an existing file. Use this to fix or "
+                "extend a file you already wrote instead of rewriting the whole "
+                "thing. old_string must be unique unless replace_all is true."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string", "description": "Exact text to find"},
+                    "new_string": {"type": "string", "description": "Replacement text"},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence"},
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+            fn=lambda path, old_string, new_string, replace_all=False: _edit(
+                root, path, old_string, new_string, replace_all
+            ),
+        )
+    )
+
+    registry.add(
+        Tool(
+            name="list_dir",
+            description="List a directory inside the workspace.",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+            fn=lambda path=".": _list(root, path),
+        )
+    )
+    if lazy:
+        for name in registry.names():
+            registry._tools[name].mounted = name in core
+    return registry
+
+
+def _bash(root: Path, command: str) -> str:
+    # shell=True resolves to cmd.exe on Windows, where the Unix tooling most
+    # prompts assume does not exist. plat.run_shell picks the interpreter
+    # explicitly and normalises decoding.
+    from .plat import run_shell
+
+    return run_shell(command, root, timeout=60.0)
+
+
+def _read(root: Path, path: str, offset: int = 1, limit: int = 200) -> str:
+    target = _resolve_inside(root, path)
+    if not target.is_file():
+        return f"ERROR: not a file: {path}"
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(0, int(offset) - 1)
+    window = lines[start : start + max(1, int(limit))]
+    numbered = "\n".join(f"{start + i + 1:>5} {line}" for i, line in enumerate(window))
+    total = len(lines)
+    shown = start + len(window)
+    return f"{numbered}\n\n[{shown}/{total} lines shown]" if numbered else "(empty file)"
+
+
+def _write(root: Path, path: str, content: str) -> str:
+    target = _resolve_inside(root, path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return f"wrote {len(content)} chars to {target.relative_to(root)}"
+
+
+def _edit(root: Path, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+    """Exact-string edit.
+
+    Ambiguity is an error, not a guess: silently editing the wrong occurrence is
+    the worst failure mode for an agent that cannot see the file. The error
+    message tells it how to disambiguate, which is what turns a failed edit into
+    a successful second attempt.
+    """
+    target = _resolve_inside(root, path)
+    if not target.is_file():
+        raise FileNotFoundError(f"not a file: {path}")
+    if not old_string:
+        raise ValueError("old_string must not be empty")
+    text = target.read_text(encoding="utf-8")
+    count = text.count(old_string)
+    if count == 0:
+        raise ValueError(
+            "old_string not found. Read the file first and copy the exact text "
+            "(whitespace and indentation included)."
+        )
+    if count > 1 and not replace_all:
+        raise ValueError(
+            f"old_string appears {count} times. Include more surrounding context, "
+            f"or pass replace_all=true."
+        )
+    replacements = count if replace_all else 1
+    target.write_text(text.replace(old_string, new_string, -1 if replace_all else 1), encoding="utf-8")
+    return f"edited {target.relative_to(root)}: {replacements} replacement(s)"
+
+
+def _list(root: Path, path: str = ".") -> str:
+    target = _resolve_inside(root, path)
+    if not target.is_dir():
+        return f"ERROR: not a directory: {path}"
+    entries = []
+    for child in sorted(target.iterdir())[:200]:
+        suffix = "/" if child.is_dir() else ""
+        entries.append(f"{child.name}{suffix}")
+    return "\n".join(entries) or "(empty)"

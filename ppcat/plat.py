@@ -1,0 +1,199 @@
+"""Platform differences, in one place.
+
+The kernel is meant to run on a laptop, a Raspberry Pi, an Android phone under
+Termux and a Windows box somebody was handed at work. Most of that is free --
+the standard library is the same -- but a handful of behaviours are not, and
+they fail in quiet ways:
+
+* `time.strftime("%z")` can be empty on Windows, which would silently change the
+  timestamp format in every event.
+* `shell=True` picks `cmd.exe` on Windows, where `grep`, `sed` and `find` do not
+  exist. That is not a bug to fix; it is a difference to surface.
+* `os.chmod(0o600)` on Windows only toggles the read-only bit. A secret file
+  that "is 0600" there is not actually private.
+* `Path.home()` raises or returns something useless when HOME is unset, which
+  happens in containers and cron.
+
+Nothing here changes behaviour on Linux — it only stops the other platforms from
+failing silently.
+"""
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+WINDOWS = os.name == "nt"
+
+
+def utc_timestamp() -> str:
+    """Fixed-format UTC stamp, independent of platform strftime quirks."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+0000")
+
+
+def home_dir() -> Path:
+    """HOME that survives missing environment variables."""
+    for key in ("PPCAT_HOME", "HOME", "USERPROFILE"):
+        value = os.environ.get(key)
+        if value:
+            return Path(value)
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError):  # pragma: no cover - exotic environments
+        return Path(os.getcwd())
+
+
+def shell_argv(command: str) -> list[str]:
+    """Run a shell command through an explicit interpreter.
+
+    `shell=True` resolves to whatever `COMSPEC` says on Windows, which is
+    usually fine for cmd built-ins and hopeless for the Unix tooling that most
+    agent prompts assume. Being explicit at least makes the behaviour visible
+    and testable.
+    """
+    if WINDOWS:
+        comspec = os.environ.get("COMSPEC") or "cmd.exe"
+        return [comspec, "/c", command]
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    if not os.path.exists(shell):
+        shell = "/bin/sh"
+    return [shell, "-c", command]
+
+
+def unix_tools_available() -> bool:
+    """Whether the commands an agent prompt usually assumes actually exist."""
+    if WINDOWS:
+        return False
+    return True
+
+
+def shell_hint() -> str:
+    """A line for the system prompt when the shell is not Unix-like."""
+    if WINDOWS:
+        return (
+            "Shell note: commands run through cmd.exe on Windows. Unix tools such as "
+            "grep, sed, awk, head, tail and find are usually unavailable; prefer the "
+            "file tools, or use PowerShell with an explicit `powershell -Command`."
+        )
+    return ""
+
+
+def run_shell(command: str, cwd: Path, timeout: float = 60.0) -> str:
+    """Execute a shell command and normalise the output for the model."""
+    try:
+        proc = subprocess.run(
+            shell_argv(command),
+            cwd=str(cwd),
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return f"ERROR: command timed out after {int(timeout)}s"
+    except (OSError, FileNotFoundError) as exc:
+        return f"ERROR: could not start a shell: {exc}"
+    stdout = decode(proc.stdout)
+    stderr = decode(proc.stderr)
+    body = stdout + (("\n[stderr]\n" + stderr) if stderr else "")
+    return f"exit={proc.returncode}\n{body.strip() or '(no output)'}"
+
+
+def decode(raw: bytes | str | None) -> str:
+    """Decode subprocess output without guessing wrong on Chinese Windows."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for encoding in ("utf-8", "utf-8-sig", _preferred_encoding(), "cp1252"):
+        if not encoding:
+            continue
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _preferred_encoding() -> str:
+    try:
+        import locale
+
+        return locale.getpreferredencoding(False) or ""
+    except Exception:  # noqa: BLE001 - locale can be broken in containers
+        return ""
+
+
+def set_private_perms(path: Path) -> tuple[bool, str]:
+    """Best-effort 0600. Returns (enforced, note).
+
+    On POSIX this is a real permission bit. On Windows it is not, and pretending
+    otherwise is how a "secret" file ends up world-readable.
+    """
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        return False, f"chmod failed: {exc}"
+
+    if not WINDOWS:
+        return True, ""
+
+    user = os.environ.get("USERNAME")
+    if not user:
+        return False, "Windows: could not determine the user; file permissions are not restricted"
+    try:
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            capture_output=True,
+            timeout=10,
+        )
+        return True, ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Windows: icacls failed ({exc}); the file may be readable by other users"
+
+
+DATA_DIR = ".ppcat"
+LEGACY_DATA_DIR = ".agentkit"
+
+
+def data_dir(workspace: Path) -> Path:
+    """Where a workspace keeps its sessions, plugins and isolation roots.
+
+    Renaming the product must not orphan existing conversations. The rule is:
+    if the old directory already exists, keep using it; otherwise create the new
+    one. Split-brain (half in one, half in the other) would be worse than either
+    name.
+    """
+    root = Path(workspace)
+    new = root / DATA_DIR
+    old = root / LEGACY_DATA_DIR
+
+    def has_sessions(base: Path) -> bool:
+        sessions = base / "sessions"
+        return sessions.is_dir() and any(sessions.glob("*.jsonl"))
+
+    # Content beats existence: an empty new directory must not shadow a legacy
+    # one that actually holds conversations.
+    if has_sessions(new):
+        return new
+    if has_sessions(old):
+        return old
+    if new.exists():
+        return new
+    if old.exists():
+        return old
+    return new
+
+
+def platform_summary() -> dict:
+    return {
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+        "windows": WINDOWS,
+        "unix_tools": unix_tools_available(),
+        "shell": (os.environ.get("COMSPEC") if WINDOWS else os.environ.get("SHELL") or "/bin/sh"),
+        "home": str(home_dir()),
+    }

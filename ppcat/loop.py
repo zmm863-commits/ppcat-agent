@@ -1,0 +1,680 @@
+"""The loop: model -> tools -> model, and everything that can stop it.
+
+The loop itself is short on purpose. What it is NOT allowed to do:
+
+  * build its own request   (log.messages() owns that)
+  * decide its own tools    (the registry owns that)
+  * swallow a provider failure (a failure is an event, then it stops)
+
+Everything the loop touches is injected, so a different platform can substitute
+any piece without editing this file.
+"""
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from .budget import Compactor, estimate_tokens
+from .events import (
+    ASSISTANT_MESSAGE,
+    CHECK,
+    COMPACTION,
+    ERROR,
+    LOOP_END,
+    TOOL_RESULT,
+    USER_MESSAGE,
+)
+from .log import SessionLog
+from .provider import (
+    Chunk,
+    Done,
+    Provider,
+    ProviderError,
+    TextDelta,
+    ToolCallComplete,
+)
+from .skills import SkillRegistry, build_system_prompt
+from .tools import CancelToken, Tool, ToolRegistry, ToolResult
+
+EventSink = Callable[[str, dict[str, Any]], None]
+
+
+@dataclass
+class CheckSpec:
+    """A command the harness runs before accepting the model's "done".
+
+    This is the difference between "the model stopped talking" and "the work is
+    verified". Without it, a session ends when the model runs out of things to
+    say -- which is exactly when nothing has been checked.
+    """
+
+    command: str
+    rounds: int = 3
+    timeout_s: float = 180.0
+    max_output_chars: int = 6000
+
+
+@dataclass
+class CheckOutcome:
+    passed: bool
+    exit_code: int
+    output: str
+    timed_out: bool = False
+
+
+def run_check(spec: CheckSpec, cwd: Path) -> CheckOutcome:
+    """Run the check command. Never raises; a broken check is a failed check."""
+    try:
+        proc = subprocess.run(
+            spec.command,
+            shell=True,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=spec.timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return CheckOutcome(False, 124, f"check timed out after {spec.timeout_s:.0f}s", True)
+    except OSError as exc:
+        return CheckOutcome(False, 127, f"could not run check: {exc}")
+    output = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
+    output = output.strip() or "(no output)"
+    if len(output) > spec.max_output_chars:
+        head = spec.max_output_chars // 2
+        output = output[:head] + "\n...[check output truncated]...\n" + output[-head:]
+    return CheckOutcome(proc.returncode == 0, proc.returncode, output)
+
+
+def repair_prompt(outcome: CheckOutcome) -> str:
+    """The message the model sees after failing its own check.
+
+    It is phrased as an engine report, not as the user speaking: the model must
+    fix the work, not argue with the person.
+    """
+    return (
+        "[自动自检未通过 · 由引擎运行，不是用户说的话]\n"
+        f"命令退出码 {outcome.exit_code}。输出如下：\n"
+        "---\n"
+        f"{outcome.output}\n"
+        "---\n"
+        "请修复后重新提交。只改必要的地方，不要重写整个文件。"
+    )
+Summarizer = Callable[[list[dict[str, Any]]], str | None]
+
+SUMMARY_SYSTEM = (
+    "You compress conversation history for another model that will continue the "
+    "work. Keep: the user's goals, decisions already made, concrete facts, file "
+    "paths, command results that matter, and open questions. Drop: greetings, "
+    "repetition, and your own deliberation. Write compact prose, no headings, "
+    "no preamble. Reply with the summary only."
+)
+
+
+@dataclass
+class LoopResult:
+    text: str
+    stop_reason: str
+    steps: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    session_id: str = ""
+    tool_calls: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+
+def ensure_tool_loader(registry: ToolRegistry) -> None:
+    """Register `load_tools` whenever something is dormant.
+
+    The catalog lives inside this tool's own description, not in the system
+    prompt: that is exactly where a model looks when deciding what it can do,
+    and it keeps the prompt free of a list that would otherwise be copied on
+    every request.
+    """
+    dormant = registry.dormant()
+    if not dormant or "load_tools" in registry.names():
+        return
+
+    # Short labels, not full descriptions. A long catalog makes the loader cost
+    # as much as the tools it replaces -- measured, not assumed
+    # (bench/tool_lazy_bench.py).
+    catalog = "\n".join(
+        f"- `{tool.name}`: {' '.join(tool.description.split())[:28]}" for tool in dormant
+    )
+    names = [tool.name for tool in dormant]
+
+    def load_tools(names: list[str]) -> str:
+        mounted, unknown = registry.mount(names if isinstance(names, list) else [names])
+        parts = []
+        if mounted:
+            parts.append(f"mounted: {', '.join(mounted)}. Available from the next step.")
+        if unknown:
+            parts.append(f"unknown: {', '.join(unknown)}. Nothing was mounted for these.")
+        return "\n".join(parts) or "nothing to do"
+
+    registry.add(
+        Tool(
+            name="load_tools",
+            description=(
+                "Load capability tools before using them. Sending a tool's schema "
+                "costs tokens on every request, so the tools below are NOT loaded "
+                "yet and CANNOT be called until you mount them here.\n\n"
+                f"Available to load:\n{catalog}\n\n"
+                "Mount what the task needs, then call it on the next step."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": f"Tool names to mount, from: {', '.join(names)}",
+                    }
+                },
+                "required": ["names"],
+            },
+            fn=load_tools,
+            max_output_chars=2000,
+        )
+    )
+
+
+def register_skill_tool(registry: ToolRegistry, skills: SkillRegistry) -> None:
+    """Expose `load_skill`. The enum of names is what makes it reliable."""
+    name, description, parameters = skills.as_tool()
+
+    def load_skill(name: str) -> str:
+        # Let the error propagate: the registry turns it into an is_error
+        # result, which is visible to the model AND to the log. Returning a
+        # string that starts with "ERROR:" would hide the failure from both.
+        try:
+            return skills.body(name)
+        except KeyError as exc:
+            raise ValueError(exc.args[0]) from exc
+
+    registry.add(
+        Tool(
+            name=name,
+            description=description,
+            parameters=parameters,
+            fn=load_skill,
+            # A skill body is the one result we do NOT want silently truncated:
+            # half a procedure is worse than none.
+            max_output_chars=60_000,
+        )
+    )
+
+
+def new_session(
+    path: Path | str,
+    persona: str,
+    skills: SkillRegistry | None = None,
+    model: str = "unknown",
+    extra_prompt: str = "",
+) -> SessionLog:
+    log = SessionLog.create(
+        Path(path), build_system_prompt(persona, skills, extra_prompt), model
+    )
+    # Durable from the first byte: an interrupted session must still be readable.
+    return log
+
+
+class Agent:
+    def __init__(
+        self,
+        provider: Provider,
+        tools: ToolRegistry,
+        log: SessionLog,
+        max_steps: int = 12,
+        token_limit: int = 12_000,
+        cancel: CancelToken | None = None,
+        compactor: Compactor | None = None,
+        on_event: EventSink | None = None,
+        summarizer: Summarizer | None = None,
+        auto_summarize: bool = True,
+        check: CheckSpec | None = None,
+    ):
+        self.provider = provider
+        self.tools = tools
+        self.log = log
+        self.max_steps = max_steps
+        self.token_limit = token_limit
+        self.cancel = cancel or CancelToken()
+        self.check = check
+        self._check_count = 0
+        self._truncations = 0
+        self.on_event = on_event or (lambda kind, data: None)
+        # Summarising is on by default because it only ever runs when the
+        # budget is already exceeded -- at that point the alternative is
+        # dropping history outright. It is not free (one extra model call), so
+        # it is switchable for tests and for offline providers.
+        self.summarizer: Summarizer | None = (
+            summarizer
+            if summarizer is not None
+            else (self._model_summary if auto_summarize else None)
+        )
+        self.compactor = compactor or Compactor(summarizer=self.summarizer)
+        self._budget_checked = False
+        ensure_tool_loader(self.tools)
+
+    # -- main entry ---------------------------------------------------------
+
+    def run(self, message: str | None = None) -> LoopResult:
+        """One turn. `message=None` resumes from the log instead of adding one."""
+        self._check_budget_once()
+        if message is not None and message.strip():
+            self.log.append(USER_MESSAGE, {"text": message.strip()}, durable=True)
+
+        prompt_tokens = 0
+        completion_tokens = 0
+        tool_call_count = 0
+        last_text = ""
+
+        try:
+            return self._run_body(message, prompt_tokens, completion_tokens, tool_call_count, last_text)
+        except Exception as exc:
+            # Every session must end with a terminal event, even a failed one.
+            # Otherwise the log has no verdict and tooling reads "none".
+            spent_in = sum(
+                (e.data.get("usage") or {}).get("prompt_tokens") or 0
+                for e in self.log.events
+                if e.kind == ASSISTANT_MESSAGE
+            )
+            spent_out = sum(
+                (e.data.get("usage") or {}).get("completion_tokens") or 0
+                for e in self.log.events
+                if e.kind == ASSISTANT_MESSAGE
+            )
+            self.log.append(
+                LOOP_END,
+                {
+                    "reason": "error",
+                    "steps": 0,
+                    "prompt_tokens": spent_in,
+                    "completion_tokens": spent_out,
+                    "error": f"{type(exc).__name__}: {exc}"[:400],
+                },
+                durable=True,
+            )
+            raise
+
+    def _run_body(self, message, prompt_tokens, completion_tokens, tool_call_count, last_text):
+        # Resume: re-run tool calls that were recorded but never answered.
+        pending = self.log.pending_tool_calls()
+        if pending:
+            self.on_event("resume", {"pending_calls": len(pending)})
+            self._execute(pending, record=True)
+
+        for step in range(1, self.max_steps + 1):
+            if self.cancel.is_set():
+                return self._end(
+                    last_text, "cancelled", step - 1, prompt_tokens, completion_tokens,
+                    tool_call_count,
+                )
+
+            messages, report = self._assemble()
+            if report is not None:
+                self.log.append(COMPACTION, report.as_event_data())
+                self.on_event("compaction", report.as_event_data())
+
+            try:
+                text, calls, done = self._stream(messages)
+            except ProviderError as exc:
+                # A reply cut off by the output cap is a SIZE problem, not a
+                # broken session. Killing the turn there throws away everything
+                # learned so far; the model can simply write the file in parts.
+                if str(exc).startswith("TRUNCATED") and self._truncations < 2:
+                    self._truncations += 1
+                    guidance = (
+                        "[引擎提示 · 上一次回复被输出上限截断，工具参数不完整，已丢弃]\n"
+                        "不要一次写一个很大的文件。拆开来写：先 write_file 写一个带结尾标记的"
+                        "骨架，再用 edit 逐段补上；单次写入控制在 150 行以内。"
+                    )
+                    self.log.append(
+                        USER_MESSAGE, {"text": guidance, "origin": "engine:budget"}, durable=True
+                    )
+                    self.on_event("truncated", {"attempt": self._truncations})
+                    continue
+                raise
+            prompt_tokens += (
+                done.usage.prompt_tokens
+                or estimate_tokens(messages, self.tools.schema())
+            )
+            completion_tokens += done.usage.completion_tokens or estimate_tokens(
+                [{"role": "assistant", "content": text}]
+            )
+            if text:
+                last_text = text
+
+            # The intent to call a tool is durable BEFORE the tool runs. That is
+            # the whole crash-resume story.
+            records = self._unique_ids(
+                [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in calls]
+            )
+            self.log.append(
+                ASSISTANT_MESSAGE,
+                {
+                    "text": text,
+                    "tool_calls": records,
+                    # Per-step usage: without this the session total is the only
+                    # number available, and you cannot tell which step got
+                    # expensive -- or validate a token estimator at all.
+                    "usage": {
+                        "prompt_tokens": done.usage.prompt_tokens,
+                        "completion_tokens": done.usage.completion_tokens,
+                    },
+                },
+                durable=bool(records),
+            )
+
+            if not records:
+                # The model stopped talking. That is not the same as "done".
+                if self.check is None:
+                    return self._end(
+                        last_text, done.reason, step, prompt_tokens, completion_tokens,
+                        tool_call_count,
+                    )
+                outcome = run_check(self.check, self._workspace())
+                self._check_count += 1
+                self.log.append(
+                    CHECK,
+                    {
+                        "round": self._check_count,
+                        "command": self.check.command,
+                        "exit_code": outcome.exit_code,
+                        "passed": outcome.passed,
+                        "timed_out": outcome.timed_out,
+                        "output": outcome.output,
+                    },
+                    durable=True,
+                )
+                self.on_event(
+                    "check",
+                    {
+                        "round": self._check_count,
+                        "passed": outcome.passed,
+                        "exit_code": outcome.exit_code,
+                        "output": outcome.output[:1200],
+                    },
+                )
+                if outcome.passed:
+                    return self._end(
+                        last_text, "verified", step, prompt_tokens, completion_tokens,
+                        tool_call_count,
+                    )
+                if self._check_count > self.check.rounds:
+                    return self._end(
+                        last_text, "check_failed", step, prompt_tokens, completion_tokens,
+                        tool_call_count,
+                    )
+                # Hand the failure back as an engine report, not as the user.
+                self.log.append(
+                    USER_MESSAGE,
+                    {"text": repair_prompt(outcome), "origin": "engine:check"},
+                    durable=True,
+                )
+                self.on_event("repair", {"round": self._check_count})
+                continue
+
+            tool_call_count += len(records)
+            for call in records:
+                self.on_event("tool_call", {"name": call["name"], "arguments": call["arguments"]})
+            results = self._execute(records, record=True)
+            for result in results:
+                self.on_event("tool_result", result.as_event_data())
+
+            if self.cancel.is_set():
+                return self._end(
+                    last_text, "cancelled", step, prompt_tokens, completion_tokens,
+                    tool_call_count,
+                )
+
+        # Out of steps with a check configured: run it anyway. "max_steps" alone
+        # tells the user nothing about whether the work product is any good --
+        # and a run that burned its whole budget deserves a verdict, not a shrug.
+        if self.check is not None:
+            outcome = run_check(self.check, self._workspace())
+            self._check_count += 1
+            self.log.append(
+                CHECK,
+                {
+                    "round": self._check_count,
+                    "command": self.check.command,
+                    "exit_code": outcome.exit_code,
+                    "passed": outcome.passed,
+                    "timed_out": outcome.timed_out,
+                    "output": outcome.output,
+                    "after": "max_steps",
+                },
+                durable=True,
+            )
+            self.on_event(
+                "check",
+                {
+                    "round": self._check_count,
+                    "passed": outcome.passed,
+                    "exit_code": outcome.exit_code,
+                    "output": outcome.output[:1200],
+                },
+            )
+            return self._end(
+                last_text,
+                "verified" if outcome.passed else "check_failed",
+                self.max_steps,
+                prompt_tokens,
+                completion_tokens,
+                tool_call_count,
+            )
+
+        return self._end(
+            last_text, "max_steps", self.max_steps, prompt_tokens, completion_tokens,
+            tool_call_count,
+        )
+
+    # -- internals ----------------------------------------------------------
+
+    def _workspace(self) -> Path:
+        """Where the check command runs: the workspace root, not the log dir."""
+        path = Path(self.log.path)
+        if path.parent.name == "sessions" and path.parent.parent.name == ".ppcat":
+            return path.parent.parent.parent
+        return Path.cwd()
+
+    def _check_budget_once(self) -> None:
+        """A budget smaller than the fixed cost is a config error, not a state.
+
+        Without this, every step emits a "still over limit" compaction warning
+        and the real cause -- tool schemas alone exceed the budget -- stays
+        invisible for the whole session.
+        """
+        if self._budget_checked:
+            return
+        self._budget_checked = True
+        tools = self.tools.schema()
+        if not tools:
+            return
+        baseline = estimate_tokens([])
+        fixed = max(0, estimate_tokens([], tools) - baseline)
+        if fixed >= self.token_limit:
+            message = (
+                f"token_limit={self.token_limit} is smaller than the fixed request cost "
+                f"({fixed} tokens for {len(tools)} tool schemas). Compaction cannot "
+                f"create room; raise token_limit above ~{fixed + 600} or register fewer tools."
+            )
+            self.log.append(ERROR, {"stage": "budget", "message": message}, durable=True)
+            self.on_event("error", {"stage": "budget", "message": message})
+
+    def _model_summary(self, messages: list[dict[str, Any]]) -> str | None:
+        """Compress history with the model. Returns None on any failure.
+
+        Returning None (instead of raising) is the contract the compactor
+        depends on: a failed summary degrades to dropping, it never ends the
+        turn. A summary is a nicety; the task is not.
+        """
+        if not messages:
+            return None
+        text_parts: list[str] = []
+        done: Done | None = None
+        try:
+            for chunk in self.provider.stream(
+                [
+                    {"role": "system", "content": SUMMARY_SYSTEM},
+                    {"role": "user", "content": _transcript(messages)},
+                ],
+                [],
+            ):
+                if isinstance(chunk, TextDelta):
+                    text_parts.append(chunk.text)
+                elif isinstance(chunk, Done):
+                    done = chunk
+                    break
+        except ProviderError as exc:
+            self.on_event("summary_failed", {"message": str(exc)})
+            return None
+        except Exception as exc:  # noqa: BLE001 - never let history compaction kill a turn
+            self.on_event("summary_failed", {"message": f"{type(exc).__name__}: {exc}"})
+            return None
+        if done is None:
+            self.on_event("summary_failed", {"message": "summarizer produced no Done"})
+            return None
+        summary = "".join(text_parts).strip()
+        return summary or None
+
+    def _unique_ids(self, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Guarantee call ids are unique across the whole session.
+
+        Resuming re-runs a provider whose ids may restart from zero, so the
+        second turn can hand us `call_1` again. A duplicated id makes a result
+        attach to the wrong call -- and `messages()` keys results by id, so the
+        request would silently pair a tool result with a different turn. Cheaper
+        to rename than to debug.
+        """
+        seen: set[str] = set()
+        for event in self.log.events:
+            for call in event.data.get("tool_calls") or []:
+                seen.add(str(call.get("id") or ""))
+        out: list[dict[str, Any]] = []
+        for call in calls:
+            raw = str(call.get("id") or "call")
+            candidate = raw
+            n = 2
+            while candidate in seen:
+                candidate = f"{raw}-{n}"
+                n += 1
+            seen.add(candidate)
+            out.append({**call, "id": candidate})
+        return out
+
+    def _assemble(self):
+        """Request = log messages, possibly compacted. There is no second path."""
+        messages = self.log.messages()
+        if not messages:
+            raise RuntimeError(
+                "session log has no system prompt; create it with new_session()"
+            )
+        # Tool schemas are part of every request but compaction cannot touch
+        # them. Hand that cost to the compactor explicitly so the report can
+        # show how much of the budget the tools alone consumed.
+        tools = self.tools.schema()
+        fixed = 0
+        if tools:
+            baseline = estimate_tokens([])
+            fixed = max(0, estimate_tokens([], tools) - baseline)
+        messages_for_fit, report = self.compactor.fit(
+            messages, self.token_limit, fixed_overhead=fixed
+        )
+        return messages_for_fit, report
+
+    def _stream(
+        self, messages: list[dict[str, Any]]
+    ) -> tuple[str, list[ToolCallComplete], Done]:
+        text_parts: list[str] = []
+        calls: list[ToolCallComplete] = []
+        done: Done | None = None
+        try:
+            for chunk in self.provider.stream(messages, self.tools.schema()):
+                if isinstance(chunk, TextDelta):
+                    text_parts.append(chunk.text)
+                    self.on_event("text", {"text": chunk.text})
+                elif isinstance(chunk, ToolCallComplete):
+                    calls.append(chunk)
+                elif isinstance(chunk, Done):
+                    if done is not None:
+                        raise ProviderError("provider yielded more than one Done")
+                    done = chunk
+                    break
+                else:  # pragma: no cover - guards future chunk types
+                    raise ProviderError(f"unknown chunk type: {type(chunk).__name__}")
+        except ProviderError as exc:
+            self.log.append(ERROR, {"stage": "provider", "message": str(exc)}, durable=True)
+            self.on_event("error", {"message": str(exc)})
+            raise
+
+        if done is None:
+            message = "provider stream ended without a Done chunk"
+            self.log.append(ERROR, {"stage": "provider", "message": message}, durable=True)
+            self.on_event("error", {"message": message})
+            raise ProviderError(message)
+        return "".join(text_parts), calls, done
+
+    def _execute(self, calls: Sequence[dict[str, Any]], record: bool) -> list[ToolResult]:
+        results = self.tools.run(list(calls), cancel=self.cancel)
+        if record:
+            for result in results:
+                # Durable: a landed result must never be re-run after a crash.
+                self.log.append(TOOL_RESULT, result.as_event_data(), durable=True)
+        return results
+
+    def _end(
+        self,
+        text: str,
+        reason: str,
+        steps: int,
+        prompt_tokens: int,
+        completion_tokens: int,
+        tool_calls: int,
+    ) -> LoopResult:
+        self.log.append(
+            LOOP_END,
+            {
+                "reason": reason,
+                "steps": steps,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            },
+            durable=True,
+        )
+        result = LoopResult(
+            text=text,
+            stop_reason=reason,
+            steps=steps,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            session_id=str(self.log.path),
+            tool_calls=tool_calls,
+        )
+        self.on_event("loop_end", {"reason": reason, "steps": steps})
+        return result
+
+
+def _transcript(messages: list[dict[str, Any]], per_message: int = 2000) -> str:
+    """Render history for the summarizer. Plain text, no JSON, no tool schema."""
+    lines: list[str] = []
+    for message in messages:
+        role = str(message.get("role") or "?")
+        body = message.get("content")
+        text = "" if body is None else str(body)
+        if len(text) > per_message:
+            text = text[:per_message] + f"...[+{len(text) - per_message} chars]"
+        parts = [f"[{role}] {text}"]
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            parts.append(f"  -> {fn.get('name')}({fn.get('arguments')})")
+        lines.append("\n".join(parts))
+    return "\n\n".join(lines)

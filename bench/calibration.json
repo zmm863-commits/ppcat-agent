@@ -1,0 +1,72 @@
+{
+  "provider": "https://api.agnes-ai.cn/v1",
+  "model": "agnes-2.5-flash",
+  "classes": {
+    "中文": {
+      "short_chars": 237,
+      "long_chars": 1422,
+      "short_tokens": 187,
+      "long_tokens": 892,
+      "tokens_per_char": 0.5949367088607594,
+      "fixed_overhead_tokens": 46.0,
+      "cjk_ratio": 0.924
+    },
+    "英文": {
+      "short_chars": 531,
+      "long_chars": 3186,
+      "short_tokens": 151,
+      "long_tokens": 676,
+      "tokens_per_char": 0.1977401129943503,
+      "fixed_overhead_tokens": 46.0,
+      "cjk_ratio": 0.0
+    },
+    "代码": {
+      "short_chars": 966,
+      "long_chars": 5796,
+      "short_tokens": 291,
+      "long_tokens": 1521,
+      "tokens_per_char": 0.2546583850931677,
+      "fixed_overhead_tokens": 45.0,
+      "cjk_ratio": 0.0
+    },
+    "JSON": null
+  },
+  "cjk_tokens_per_char": 0.5949,
+  "ascii_tokens_per_char": 0.2262,
+  "mean_fixed_overhead_tokens": 45.7,
+  "old_divisor": 3.4,
+  "old_mean_abs_error_pct": 32.3,
+  "validation": [
+    {
+      "label": "混合中英代码",
+      "chars": 834,
+      "cjk_chars": 146,
+      "actual_tokens": 291,
+      "old_estimate": 249,
+      "old_error_pct": -14.4,
+      "new_estimate": 292,
+      "new_error_pct": 0.3
+    },
+    {
+      "label": "纯中文长段",
+      "chars": 948,
+      "cjk_chars": 876,
+      "actual_tokens": 610,
+      "old_estimate": 282,
+      "old_error_pct": -53.8,
+      "new_estimate": 587,
+      "new_error_pct": -3.8
+    },
+    {
+      "label": "中文+JSON",
+      "chars": 883,
+      "cjk_chars": 292,
+      "actual_tokens": 369,
+      "old_estimate": 263,
+      "old_error_pct": -28.7,
+      "new_estimate": 357,
+      "new_error_pct": -3.3
+    }
+  ],
+  "new_mean_abs_error_pct": 2.5
+}

@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>速记</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif;
+    background: #0d1117; color: #dbe6f5; font-size: 13px;
+  }
+  h1 { font-size: 13px; margin: 0 0 4px; font-weight: 600; }
+  .hint { color: #7b8aa3; font-size: 11px; margin-bottom: 12px; line-height: 1.5; }
+  input, textarea {
+    width: 100%; background: #131a24; color: #dbe6f5; border: 1px solid #24303f;
+    border-radius: 8px; padding: 8px 10px; font: 12.5px/1.5 inherit; outline: none;
+  }
+  input:focus, textarea:focus { border-color: #5f9cf8; }
+  textarea { min-height: 130px; resize: vertical; margin-top: 8px; }
+  button {
+    margin-top: 10px; padding: 8px 14px; border-radius: 8px; border: 0;
+    background: #5f9cf8; color: #04101f; font: 600 12.5px system-ui; cursor: pointer; width: 100%;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { margin-top: 10px; font-size: 11.5px; color: #7b8aa3; min-height: 16px; }
+  #status.ok { color: #59c98d; }
+  #status.err { color: #f2718a; }
+</style>
+</head>
+<body>
+  <h1>速记</h1>
+  <div class="hint">存在工作区的 <code>notes/</code> 下，agent 之后能直接读到。</div>
+  <input id="title" placeholder="标题" value="随手记">
+  <textarea id="body" placeholder="写点什么…"></textarea>
+  <button id="save">保存为文件</button>
+  <div id="status">正在连接宿主…</div>
+
+<script>
+// 这个页面跑在沙箱里（无 allow-same-origin）：没有 cookie，调不到 /api/*。
+// 所有请求都通过 postMessage 求宿主代劳——这就是插件与宿主之间的权限边界。
+let seq = 0;
+const pending = new Map();
+const $status = document.getElementById('status');
+
+function call(path, method, body, headers, raw) {
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    parent.postMessage({ type: 'ppcat.call', id, path, method, body, headers, raw }, '*');
+    setTimeout(() => {
+      if (pending.has(id)) { pending.delete(id); reject(new Error('宿主超时')); }
+    }, 20000);
+  });
+}
+
+window.addEventListener('message', (event) => {
+  const msg = event.data || {};
+  if (msg.type === 'ppcat.init') {
+    $status.textContent = '已连接宿主 · 工作区 #' + msg.workspace;
+    $status.className = '';
+  }
+  if (msg.type === 'ppcat.result') {
+    const job = pending.get(msg.id);
+    if (!job) return;
+    pending.delete(msg.id);
+    msg.ok ? job.resolve(msg.data) : job.reject(new Error(msg.data && msg.data.error || ('HTTP ' + msg.status)));
+  }
+});
+
+parent.postMessage({ type: 'ppcat.hello' }, '*');
+
+document.getElementById('save').addEventListener('click', async () => {
+  const title = document.getElementById('title').value.trim() || '随手记';
+  const body = document.getElementById('body').value;
+  if (!body.trim()) { $status.textContent = '正文是空的'; $status.className = 'err'; return; }
+  const btn = document.getElementById('save');
+  btn.disabled = true; $status.textContent = '保存中…'; $status.className = '';
+  try {
+    const md = '# ' + title + '\n\n' + body + '\n';
+    const name = (title.replace(/[^\w\u4e00-\u9fa5-]/g, '_') || 'note') + '.md';
+    const res = await call('/api/upload', 'POST', undefined, { 'X-Filename': name }, md);
+    $status.textContent = '已存为 ' + res.path + '（' + res.size + ' 字节）';
+    $status.className = 'ok';
+    parent.postMessage({ type: 'ppcat.insert', text: res.path }, '*');
+  } catch (err) {
+    $status.textContent = '保存失败：' + err.message;
+    $status.className = 'err';
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

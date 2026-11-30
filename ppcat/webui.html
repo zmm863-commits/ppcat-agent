@@ -1,0 +1,951 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ppcat agent</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a21; --line: #262c36;
+    --text: #e6e8ee; --dim: #8b93a3; --accent: #5b9cf8; --warn: #e8b04b;
+    --err: #f2718a; --ok: #59c98d;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header b { font-weight: 650; letter-spacing: .3px; }
+  header .id { color: var(--dim); font: 12px var(--mono); }
+  header #model { color: var(--ok); font: 12px var(--mono); padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; }
+  header .spacer { flex: 1; }
+  #stats { color: var(--dim); font: 12px var(--mono); }
+  .cols { flex: 1; display: flex; min-height: 0; }
+  main { flex: 1; overflow-y: auto; padding: 22px 18px 8px; }
+  aside {
+    width: 232px; border-left: 1px solid var(--line); background: var(--panel);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  aside .head {
+    padding: 9px 12px; border-bottom: 1px solid var(--line); color: var(--dim);
+    font: 11px var(--mono); letter-spacing: .12em; display: flex; justify-content: space-between;
+  }
+  aside .head button {
+    background: none; border: 1px solid var(--line); color: var(--dim); border-radius: 6px;
+    font: 10px var(--mono); padding: 2px 6px; cursor: pointer; min-width: 0;
+  }
+  .wsbar { display: flex; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
+  .wsbar select {
+    flex: 1; min-width: 0; background: var(--bg); color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px;
+    font: 11px var(--mono); outline: none;
+  }
+  .wsbar button {
+    background: none; border: 1px solid var(--line); color: var(--accent);
+    border-radius: 6px; font: 13px var(--mono); padding: 2px 9px; cursor: pointer; min-width: 0;
+  }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); }
+  .tab {
+    flex: 1; background: none; border: 0; border-bottom: 2px solid transparent;
+    color: var(--dim); font: 11px var(--mono); padding: 8px 0; cursor: pointer; letter-spacing: .08em;
+  }
+  .tab.on { color: var(--text); border-bottom-color: var(--accent); }
+  .tabpane { display: none; overflow-y: auto; flex: 1; }
+  .tabpane.on { display: block; }
+  #files { padding: 6px 0; }
+  #plugins, #sessions { padding: 6px 0; }
+  .card {
+    margin: 6px 10px; padding: 8px 10px; border: 1px solid var(--line);
+    border-radius: 8px; cursor: pointer; background: #12161d;
+  }
+  .card:hover { border-color: #3a4a66; }
+  .card .t { font: 12px var(--mono); color: #dbe6f5; display: flex; justify-content: space-between; gap: 6px; }
+  .card .d { font: 11px/1.45 inherit; color: var(--dim); margin-top: 3px; }
+  .card .badge {
+    font: 9.5px var(--mono); color: var(--warn); border: 1px solid rgba(232,176,75,.4);
+    border-radius: 999px; padding: 1px 6px;
+  }
+  .card .badge.ok { color: var(--ok); border-color: rgba(89,201,141,.4); }
+  .card .badge.bad { color: var(--err); border-color: rgba(242,113,138,.4); }
+  #files .f {
+    display: block; padding: 5px 12px; font: 11.5px var(--mono); color: #b9c6da;
+    cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    border-left: 2px solid transparent;
+  }
+  #files .f:hover { background: #1d2330; color: #eaf2ff; border-left-color: var(--accent); }
+  #files .f .sz { color: #5d6a80; font-size: 10px; margin-left: 6px; }
+  #files .empty { padding: 12px; color: var(--dim); font: 11px var(--mono); }
+
+  #settings {
+    position: fixed; inset: 0; display: none; z-index: 30;
+    background: rgba(4,6,11,.86); backdrop-filter: blur(4px);
+    align-items: center; justify-content: center; padding: 20px;
+  }
+  #settings.on { display: flex; }
+  .sheet {
+    width: 100%; max-width: 560px; max-height: 90vh; display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+  }
+  .sheetbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 14px; border-bottom: 1px solid var(--line); font: 13px var(--mono); color: var(--text);
+  }
+  .sheetbar button {
+    background: none; border: 1px solid var(--line); color: var(--dim); border-radius: 6px;
+    padding: 3px 9px; font: 11px var(--mono); cursor: pointer; min-width: 0;
+  }
+  .sheetbody { padding: 14px; overflow-y: auto; }
+  .row { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; }
+  .row label { width: 96px; flex: none; color: var(--dim); font: 11px var(--mono); }
+  .row input, .row select, .row textarea {
+    flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 7px 9px; font: 12px var(--mono); outline: none; min-width: 0;
+  }
+  .row textarea { font: 12px/1.5 inherit; resize: vertical; }
+  .row input:focus, .row select:focus, .row textarea:focus { border-color: var(--accent); }
+  .muted { color: var(--dim); font: 11px var(--mono); }
+  .row .check { display: flex; align-items: center; gap: 7px; flex: 1; color: var(--text); font: 11.5px inherit; width: auto; }
+  .row .check input { flex: none; width: auto; }
+  #sStatus.ok { color: var(--ok); }
+  #sStatus.err { color: var(--err); }
+  .actions { display: flex; gap: 8px; margin-top: 12px; }
+  .actions button {
+    flex: 1; padding: 9px; border-radius: 8px; border: 1px solid var(--line);
+    background: none; color: var(--text); font: 12px var(--mono); cursor: pointer; min-width: 0;
+  }
+  .actions button.primary { background: var(--accent); color: #04101f; border-color: transparent; font-weight: 600; }
+  .actions button:disabled { opacity: .5; cursor: default; }
+
+  #preview {
+    position: fixed; inset: 0; display: none; z-index: 20;
+    background: rgba(4, 6, 11, .82); backdrop-filter: blur(4px);
+  }
+  #preview.on { display: flex; flex-direction: column; }
+  #preview .bar {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    border-bottom: 1px solid var(--line); background: var(--panel); font: 12px var(--mono);
+  }
+  #preview .bar .path { color: var(--text); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #preview .bar a, #preview .bar button {
+    color: var(--accent); background: none; border: 1px solid var(--line); border-radius: 6px;
+    padding: 3px 9px; font: 11px var(--mono); cursor: pointer; text-decoration: none;
+  }
+  #preview .stage { flex: 1; overflow: auto; padding: 16px; display: flex; }
+  #preview img { max-width: 100%; max-height: 100%; margin: auto; display: block; border-radius: 6px; }
+  #preview iframe { flex: 1; border: 1px solid var(--line); border-radius: 8px; background: #fff; min-height: 0; }
+  #preview pre {
+    margin: 0; padding: 16px; background: #0b0f16; border: 1px solid var(--line);
+    border-radius: 8px; color: #cfd9e8; font: 12.5px/1.6 var(--mono);
+    white-space: pre-wrap; word-break: break-word; width: 100%; align-self: flex-start;
+  }
+  .wrap { max-width: 780px; margin: 0 auto; }
+  .msg { margin: 0 0 18px; }
+  .msg .role { color: var(--dim); font: 11px var(--mono); text-transform: uppercase; letter-spacing: .8px; margin-bottom: 5px; }
+  .msg .body { white-space: pre-wrap; word-break: break-word; }
+  .user .body { color: #cfd6e4; }
+  .assistant .body { color: var(--text); }
+  .tool {
+    font: 12.5px/1.55 var(--mono); color: var(--dim);
+    border-left: 2px solid var(--line); padding: 2px 0 2px 12px; margin: 0 0 12px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .tool b { color: var(--warn); font-weight: 600; }
+  .sys { font: 12px var(--mono); color: var(--dim); margin: 0 0 14px; }
+  .sys.err { color: var(--err); }
+  .sys.ok { color: var(--ok); }
+  footer { border-top: 1px solid var(--line); background: var(--panel); padding: 12px 18px 16px; }
+  .composer { max-width: 780px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+  textarea {
+    flex: 1; resize: none; min-height: 46px; max-height: 200px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px 14px; font: inherit; outline: none;
+  }
+  textarea:focus { border-color: #3a4a66; }
+  button {
+    background: var(--accent); color: #08111f; border: 0; border-radius: 10px;
+    padding: 12px 18px; font: 600 14px inherit; cursor: pointer; min-width: 76px;
+  }
+  button:disabled { opacity: .45; cursor: default; }
+  button.stop { background: var(--warn); }
+  button.ghost {
+    background: none; border: 1px solid var(--line); color: var(--dim);
+    min-width: 46px; padding: 12px 10px; font-size: 15px;
+  }
+  button.ghost:hover { color: var(--text); border-color: #3a4a66; }
+  #stage.dragover::after {
+    content: '松开即可上传'; position: absolute; inset: 0; display: flex;
+    align-items: center; justify-content: center; font: 15px var(--mono);
+    color: var(--accent); background: rgba(95,156,248,.1);
+    border: 2px dashed var(--accent); pointer-events: none;
+  }
+  #stage { position: relative; }
+  .hint { max-width: 780px; margin: 8px auto 0; color: var(--dim); font: 11.5px var(--mono); }
+</style>
+</head>
+<body id="stage">
+<header>
+  <b>ppcat agent</b>
+  <span class="id" id="sid">未开始</span>
+  <span id="model" title="当前会话使用的模型">…</span>
+  <button id="openSettings" title="模型设置" style="background:none;border:1px solid var(--line);color:var(--dim);border-radius:999px;padding:2px 9px;font:11px var(--mono);cursor:pointer;min-width:0;">⚙ 设置</button>
+  <span class="spacer"></span>
+  <span id="stats">—</span>
+</header>
+
+<div class="cols">
+  <main><div class="wrap" id="log"></div></main>
+  <aside>
+    <div class="wsbar">
+      <select id="wsSelect" title="工作区"></select>
+      <button id="newSession" title="在当前工作区新开会话">＋</button>
+    </div>
+    <div class="tabs">
+      <button class="tab on" data-tab="files">产物</button>
+      <button class="tab" data-tab="plugins">插件</button>
+      <button class="tab" data-tab="sessions">会话</button>
+    </div>
+    <div class="tabpane on" id="pane-files"><div id="files"></div></div>
+    <div class="tabpane" id="pane-plugins"><div id="plugins"></div></div>
+    <div class="tabpane" id="pane-sessions"><div id="sessions"></div></div>
+  </aside>
+</div>
+
+<div id="settings">
+  <div class="sheet">
+    <div class="sheetbar">
+      <b>模型设置</b>
+      <button id="closeSettings">关闭</button>
+    </div>
+    <div class="sheetbody">
+      <div class="row">
+        <label>provider</label>
+        <select id="sProvider">
+          <option value="demo">demo —— 内置脚本模型，不联网</option>
+          <option value="openai">openai —— 任何 OpenAI 兼容接口</option>
+          <option value="mock">mock —— 测试用</option>
+        </select>
+      </div>
+      <div class="row"><label>model</label><input id="sModel" placeholder="agnes-2.5-flash"></div>
+      <div class="row"><label>base_url</label><input id="sBaseUrl" placeholder="https://api.agnes-ai.cn/v1"></div>
+      <div class="row"><label>api_key_env</label><input id="sKeyEnv" placeholder="AGNES_API_KEY"></div>
+      <div class="row"><label>API key</label><input id="sKey" type="password" placeholder="留空 = 不改动（当前值不会回显）"></div>
+      <div class="row"><label>密钥状态</label><span id="sKeyState" class="muted">—</span></div>
+      <div class="row"><label>token_limit</label><input id="sTokenLimit" type="number" min="2000"></div>
+      <div class="row"><label>max_steps</label><input id="sMaxSteps" type="number" min="1"></div>
+      <div class="row"><label>max_tokens</label><input id="sMaxTokens" type="number" min="256"></div>
+      <div class="row"><label>retries</label><input id="sRetries" type="number" min="0"></div>
+      <div class="row"><label>会话隔离</label>
+        <label class="check"><input type="checkbox" id="sIsolate"> 每个会话用独立目录，看不到工作区里别的文件</label>
+      </div>
+      <div class="row"><label>禁止工具</label><input id="sDeny" placeholder="bash, edit（逗号分隔，留空=不禁止）"></div>
+      <div class="row"><label>需批准</label><input id="sAsk" placeholder="bash（终端里会问一声；Web 里会要求你确认）"></div>
+      <div class="row"><label>危险命令</label>
+        <label class="check"><input type="checkbox" id="sDangerous"> 拦截 rm -rf / mkfs / dd / shutdown 等模式</label>
+      </div>
+      <div class="row"><label>persona</label><textarea id="sPersona" rows="3"></textarea></div>
+      <div class="row"><label>配置文件</label><span id="sConfigPath" class="muted">—</span></div>
+      <div class="actions">
+        <button id="testModel">测试连接</button>
+        <button id="saveModel" class="primary">保存</button>
+      </div>
+      <div id="sStatus" class="muted"></div>
+    </div>
+  </div>
+</div>
+
+<div id="preview">
+  <div class="bar">
+    <span class="path" id="pvPath"></span>
+    <a id="pvOpen" target="_blank" rel="noopener">新标签打开</a>
+    <button id="pvClose">关闭</button>
+  </div>
+  <div class="stage" id="pvStage"></div>
+</div>
+
+<footer>
+  <div class="composer">
+    <button id="attach" class="ghost" title="上传文件（也可以直接把文件拖进来，或 Ctrl+V 粘贴）">📎</button>
+    <input type="file" id="fileInput" multiple hidden>
+    <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行；拖文件进来可以直接上传）"></textarea>
+    <button id="send">发送</button>
+    <button id="stop" class="stop" hidden>停止</button>
+  </div>
+  <div class="hint">同一个内核，第二个壳：这里只做「输入→user.message、事件→DOM、断开→cancel」。</div>
+</footer>
+
+<script>
+const $log = document.getElementById('log');
+const $input = document.getElementById('input');
+const $send = document.getElementById('send');
+const $stop = document.getElementById('stop');
+const $sid = document.getElementById('sid');
+const $stats = document.getElementById('stats');
+const $model = document.getElementById('model');
+
+let sessionId = null;
+let busy = false;
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function appendMessage(role, text) {
+  const wrap = el('div', 'msg ' + role);
+  wrap.appendChild(el('div', 'role', role === 'user' ? '你' : 'agent'));
+  const body = el('div', 'body', '');
+  wrap.appendChild(body);
+  $log.appendChild(wrap);
+  return body;
+}
+
+function appendTool(name, args) {
+  const node = el('div', 'tool');
+  node.innerHTML = '<b>' + name + '</b> ' + escapeHtml(args || '');
+  $log.appendChild(node);
+  return node;
+}
+
+function appendChip(text) {
+  let bar = $log.querySelector('.chips');
+  if (!bar || bar.dataset.turn !== String(turnSeq)) {
+    bar = document.createElement('div');
+    bar.className = 'chips';
+    bar.dataset.turn = String(turnSeq);
+    $log.appendChild(bar);
+  }
+  const chip = document.createElement('span');
+  chip.className = 'chip';
+  chip.textContent = text;
+  bar.appendChild(chip);
+  scroll();
+}
+
+function appendSys(text, cls) {
+  const node = el('div', 'sys ' + (cls || ''), text);
+  $log.appendChild(node);
+  return node;
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, ch => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+  ));
+}
+
+function scroll() { $log.parentElement.scrollTop = $log.parentElement.scrollHeight; }
+
+function setBusy(value) {
+  busy = value;
+  $send.disabled = value;
+  $stop.hidden = !value;
+  $input.disabled = value;
+}
+
+async function ensureSession() {
+  if (sessionId) return sessionId;
+  const res = await fetch('/api/sessions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ws: wsIndex })
+  });
+  const data = await res.json();
+  sessionId = data.id;
+  $sid.textContent = sessionId;
+  return sessionId;
+}
+
+// 斜杠命令：不走模型，直接执行
+let commandNames = [];
+async function loadCommands() {
+  try {
+    const data = await (await fetch('/api/commands')).json();
+    commandNames = data.commands || [];
+  } catch (e) { commandNames = []; }
+}
+
+async function runCommand(raw) {
+  const match = raw.match(/^\/([\w-]+)\s*([\s\S]*)$/);
+  if (!match) return false;
+  const [, name, args] = match;
+  if (name === 'help') {
+    appendMessage('user', raw);
+    const lines = commandNames.length
+      ? commandNames.map(c => '/' + c.name + (c.args ? ' ' + c.args : '') + ' —— ' + c.description)
+      : ['（没有已加载的命令插件）'];
+    appendMessage('assistant', '可用命令：\n' + lines.join('\n'));
+    return true;
+  }
+  if (!commandNames.some(c => c.name === name)) return false;
+  appendMessage('user', raw);
+  const body = await (async () => {
+    const res = await fetch('/api/command', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, args, ws: wsIndex }),
+    });
+    if (!res.ok) return { text: '命令不存在：/' + name, ok: false };
+    return res.json();
+  })();
+  appendMessage('assistant', body.text);
+  loadFiles();
+  return true;
+}
+
+async function send() {
+  const text = $input.value.trim();
+  if (!text || busy) return;
+
+  if (text.startsWith('/')) {
+    $input.value = '';
+    const handled = await runCommand(text);
+    if (handled) return;
+  }
+  $input.value = '';
+  $input.style.height = 'auto';
+  appendMessage('user', text);
+  turnSeq++;
+  const body = appendMessage('assistant', '');
+  setBusy(true);
+  scroll();
+
+  try {
+    const id = await ensureSession();
+    const res = await fetch('/api/turn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, message: text })
+    });
+    // A 401 or 500 must never look like "the model said nothing" -- that is how
+    // an expired token turned into a silent empty answer.
+    if (!res.ok) {
+      let detail = 'HTTP ' + res.status;
+      try {
+        const err = await res.json();
+        detail = (err.error || detail) + (err.hint ? ' —— ' + err.hint : '');
+      } catch (e) {}
+      body.textContent = '请求被拒绝：' + detail;
+      body.style.color = 'var(--err)';
+      if (res.status === 401) {
+        appendSys('令牌失效了：请用 ppcat web 打印的那个带 ?t= 的地址重新打开本页。', 'err');
+      }
+      setBusy(false);
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let answer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const line = frame.trim();
+        if (!line.startsWith('data:')) continue;
+        let event;
+        try { event = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+        handle(event, body, (t) => { answer += t; });
+      }
+      scroll();
+    }
+    if (!answer) {
+      body.textContent = '（模型这一轮没有返回文字，可能只调用了工具）';
+      body.style.color = 'var(--dim)';
+    }
+  } catch (err) {
+    appendSys('连接失败：' + err.message, 'err');
+  } finally {
+    setBusy(false);
+    // 让页面自己说清楚在用哪个模型：不然「配好了」和「没配」长得一模一样
+fetch('/api/info').then(r => r.json()).then(info => {
+  $model.textContent = info.model;
+  if (info.demo) {
+    $model.textContent = info.model + '（演示，不联网）';
+    $model.style.color = 'var(--warn)';
+  }
+}).catch(() => { $model.textContent = '模型未知'; });
+
+$input.focus();
+    scroll();
+  }
+}
+
+function handle(event, body, onText) {
+  const { kind, data } = event;
+  if (kind === 'text') {
+    onText(data.text);
+    body.textContent = body.textContent + data.text;
+    return;
+  }
+  if (kind === 'tool_call') {
+    appendTool(data.name, JSON.stringify(data.arguments));
+    return;
+  }
+  if (kind === 'tool_result') {
+    const preview = String(data.content || '').split('\n').slice(0, 3).join(' ');
+    appendSys('→ ' + data.name + (data.is_error ? ' 失败' : '') + '：' + preview.slice(0, 160), data.is_error ? 'err' : '');
+    return;
+  }
+  if (kind === 'compaction') {
+    appendSys('[压缩] ' + data.before_tokens + ' → ' + data.after_tokens + ' tokens · ' + (data.actions || []).join('; '));
+    return;
+  }
+  if (kind === 'retry') {
+    appendSys('[重试] ' + data.message, '');
+    return;
+  }
+  if (kind === 'tool_call') {
+    const arg = data.arguments && (data.arguments.path || data.arguments.command || '');
+    appendChip((data.name || 'tool') + (arg ? ' ' + String(arg).slice(0, 60) : ''));
+    return;
+  }
+  if (kind === 'done') {
+    loadFiles();   // 产物是这一轮里刚写出来的
+    $stats.textContent = data.stop_reason + ' · steps ' + data.steps
+      + ' · tools ' + data.tool_calls
+      + ' · in ' + data.prompt_tokens + ' / out ' + data.completion_tokens;
+    if (data.stop_reason === 'cancelled') appendSys('已中断（日志已保存，可续跑）', 'ok');
+    return;
+  }
+  if (kind === 'error') {
+    appendSys('错误：' + data.message, 'err');
+  }
+}
+
+$send.addEventListener('click', send);
+$stop.addEventListener('click', async () => {
+  if (!sessionId) return;
+  await fetch('/api/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sessionId }) });
+  appendSys('已请求停止，将在下一个步边界生效…', 'ok');
+});
+$input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$input.addEventListener('input', () => {
+  $input.style.height = 'auto';
+  $input.style.height = Math.min(200, $input.scrollHeight) + 'px';
+});
+// 让页面自己说清楚在用哪个模型：不然「配好了」和「没配」长得一模一样
+fetch('/api/info').then(r => r.json()).then(info => {
+  $model.textContent = info.model;
+  if (info.demo) {
+    $model.textContent = info.model + '（演示，不联网）';
+    $model.style.color = 'var(--warn)';
+  }
+}).catch(() => { $model.textContent = '模型未知'; });
+
+// ─── 模型设置 ────────────────────────────────────────────────────────────
+const $settings = document.getElementById('settings');
+const $sStatus = document.getElementById('sStatus');
+const S = (id) => document.getElementById(id);
+
+async function loadModelSettings() {
+  const data = await (await fetch('/api/config')).json();
+  S('sProvider').value = data.provider || 'demo';
+  S('sModel').value = data.model || '';
+  S('sBaseUrl').value = data.base_url || '';
+  S('sKeyEnv').value = data.api_key_env || '';
+  S('sTokenLimit').value = data.token_limit || 12000;
+  S('sMaxSteps').value = data.max_steps || 12;
+  S('sMaxTokens').value = data.max_tokens || 8192;
+  S('sRetries').value = data.retries ?? 3;
+  S('sPersona').value = data.persona || '';
+  S('sIsolate').checked = !!data.isolate_sessions;
+  S('sDeny').value = (data.deny_tools || []).join(', ');
+  S('sAsk').value = (data.confirm_tools || []).join(', ');
+  S('sDangerous').checked = !!data.block_dangerous;
+  S('sKey').value = '';
+  S('sKeyState').textContent = (data.has_key ? '已设置 · ' : '未设置 · ') + (data.key_source || '');
+  S('sConfigPath').textContent = data.config_path || '（没有配置文件，保存时会新建）';
+  $model.textContent = data.label || data.provider;
+  $sStatus.textContent = '';
+  $sStatus.className = 'muted';
+}
+
+function settingsPayload() {
+  const payload = {
+    provider: S('sProvider').value,
+    model: S('sModel').value.trim(),
+    base_url: S('sBaseUrl').value.trim(),
+    api_key_env: S('sKeyEnv').value.trim(),
+    token_limit: Number(S('sTokenLimit').value),
+    max_steps: Number(S('sMaxSteps').value),
+    max_tokens: Number(S('sMaxTokens').value),
+    retries: Number(S('sRetries').value),
+    persona: S('sPersona').value,
+    isolate_sessions: S('sIsolate').checked,
+    deny_tools: S('sDeny').value,
+    confirm_tools: S('sAsk').value,
+    block_dangerous: S('sDangerous').checked,
+  };
+  const key = S('sKey').value.trim();
+  if (key) payload.api_key = key;
+  return payload;
+}
+
+S('openSettings').addEventListener('click', async () => {
+  $settings.classList.add('on');
+  try { await loadModelSettings(); } catch (e) { $sStatus.textContent = '读不到配置：' + e.message; }
+});
+S('closeSettings').addEventListener('click', () => $settings.classList.remove('on'));
+$settings.addEventListener('click', (e) => { if (e.target === $settings) $settings.classList.remove('on'); });
+
+S('testModel').addEventListener('click', async () => {
+  const btn = S('testModel');
+  btn.disabled = true; $sStatus.className = 'muted'; $sStatus.textContent = '正在用当前设置发一次请求…';
+  try {
+    const res = await fetch('/api/config/test', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settingsPayload()),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      $sStatus.className = 'ok';
+      $sStatus.textContent = '通了 · ' + data.label + ' · ' + data.ms + 'ms · 回复「' + data.reply + '」';
+    } else {
+      $sStatus.className = 'err';
+      $sStatus.textContent = '失败：' + (data.error || '未知错误');
+    }
+  } catch (e) {
+    $sStatus.className = 'err'; $sStatus.textContent = '请求失败：' + e.message;
+  } finally { btn.disabled = false; }
+});
+
+S('saveModel').addEventListener('click', async () => {
+  const btn = S('saveModel');
+  btn.disabled = true; $sStatus.className = 'muted'; $sStatus.textContent = '保存中…';
+  try {
+    const res = await fetch('/api/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settingsPayload()),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $sStatus.className = 'err'; $sStatus.textContent = '没保存：' + (data.error || res.status);
+      return;
+    }
+    $sStatus.className = 'ok';
+    $sStatus.textContent = '已保存到 ' + (data.wrote || '配置') + ' · 当前 ' + data.label;
+    S('sKey').value = '';
+    S('sKeyState').textContent = (data.settings.has_key ? '已设置 · ' : '未设置 · ') + data.settings.key_source;
+    $model.textContent = data.label;
+  } catch (e) {
+    $sStatus.className = 'err'; $sStatus.textContent = '保存失败：' + e.message;
+  } finally { btn.disabled = false; }
+});
+
+// ─── 上传 ────────────────────────────────────────────────────────────────
+const $attach = document.getElementById('attach');
+const $fileInput = document.getElementById('fileInput');
+const $stage = document.body;   // 整页都可以当拖放目标
+
+async function uploadOne(file) {
+  const res = await fetch('/api/upload', {
+    method: 'POST',
+    headers: { 'X-Filename': encodeURIComponent(file.name), 'X-Workspace': String(wsIndex) },
+    body: file,
+  });
+  if (!res.ok) {
+    let msg = 'HTTP ' + res.status;
+    try { msg = (await res.json()).error || msg; } catch (e) {}
+    throw new Error(file.name + ': ' + msg);
+  }
+  return res.json();
+}
+
+async function uploadFiles(list) {
+  const files = Array.from(list || []);
+  if (!files.length) return;
+  const done = [];
+  for (const f of files) {
+    try {
+      const info = await uploadOne(f);
+      done.push(info);
+      appendSys('已上传 ' + info.path + '（' + (info.size / 1024).toFixed(1) + ' KB）', 'ok');
+    } catch (err) {
+      appendSys('上传失败 ' + err.message, 'err');
+    }
+  }
+  if (done.length) {
+    // put the paths into the message so the model knows what to look at
+    const refs = done.map(d => d.path).join(' ');
+    $input.value = ($input.value ? $input.value.trim() + ' ' : '') + refs;
+    $input.focus();
+    loadFiles();
+  }
+}
+
+$attach.addEventListener('click', () => $fileInput.click());
+$fileInput.addEventListener('change', () => { uploadFiles($fileInput.files); $fileInput.value = ''; });
+
+let dragDepth = 0;
+$stage.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; $stage.classList.add('dragover'); });
+$stage.addEventListener('dragover', (e) => { e.preventDefault(); });
+$stage.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $stage.classList.remove('dragover'); } });
+$stage.addEventListener('drop', (e) => {
+  e.preventDefault(); dragDepth = 0; $stage.classList.remove('dragover');
+  if (e.dataTransfer && e.dataTransfer.files) uploadFiles(e.dataTransfer.files);
+});
+document.addEventListener('paste', (e) => {
+  const items = (e.clipboardData && e.clipboardData.files) || [];
+  if (items.length) { e.preventDefault(); uploadFiles(items); }
+});
+
+// ─── 面板：工作区 / 产物 / 插件 / 会话 ───────────────────────────────────
+const $files = document.getElementById('files');
+const $plugins = document.getElementById('plugins');
+const $sessions = document.getElementById('sessions');
+const $wsSelect = document.getElementById('wsSelect');
+const $preview = document.getElementById('preview');
+const $pvStage = document.getElementById('pvStage');
+const $pvPath = document.getElementById('pvPath');
+const $pvOpen = document.getElementById('pvOpen');
+
+let wsIndex = 0;
+let turnSeq = 0;   // groups tool chips under the right message
+
+function humanSize(n) {
+  if (n < 1024) return n + 'B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + 'K';
+  return (n / 1024 / 1024).toFixed(1) + 'M';
+}
+const when = (ts) => new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }).slice(5, 16);
+
+// 页签
+document.querySelectorAll('.tab').forEach((tab) => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('on'));
+    document.querySelectorAll('.tabpane').forEach(p => p.classList.remove('on'));
+    tab.classList.add('on');
+    document.getElementById('pane-' + tab.dataset.tab).classList.add('on');
+    if (tab.dataset.tab === 'sessions') loadSessions();
+    if (tab.dataset.tab === 'plugins') loadPlugins();
+  });
+});
+
+async function loadWorkspaces() {
+  try {
+    const data = await (await fetch('/api/workspaces')).json();
+    $wsSelect.innerHTML = '';
+    data.workspaces.forEach((w) => {
+      const opt = document.createElement('option');
+      opt.value = w.index;
+      opt.textContent = w.name + ' · ' + w.sessions + ' 会话';
+      opt.title = w.path;
+      $wsSelect.appendChild(opt);
+    });
+    wsIndex = Number($wsSelect.value || 0);
+  } catch (e) {}
+}
+$wsSelect.addEventListener('change', () => {
+  wsIndex = Number($wsSelect.value);
+  sessionId = null;                       // 换工作区 = 换会话
+  $log.innerHTML = '';
+  appendSys('已切换到工作区 ' + $wsSelect.options[$wsSelect.selectedIndex].textContent, 'ok');
+  loadFiles();
+  loadSessions();
+});
+
+async function loadFiles() {
+  try {
+    const res = await fetch('/api/files?ws=' + wsIndex);
+    if (!res.ok) return;
+    const data = await res.json();
+    $files.innerHTML = '';
+    if (!data.files.length) { $files.innerHTML = '<div class="empty">工作区里还没有文件</div>'; return; }
+    for (const f of data.files) {
+      const row = document.createElement('div');
+      row.className = 'f';
+      row.title = f.path;
+      row.innerHTML = escapeHtml(f.path) + '<span class="sz">' + humanSize(f.size) + '</span>';
+      row.addEventListener('click', () => preview(f));
+      $files.appendChild(row);
+    }
+  } catch (e) {}
+}
+
+async function loadPlugins() {
+  try {
+    const data = await (await fetch('/api/plugins')).json();
+    $plugins.innerHTML = '';
+    if (!data.plugins.length) {
+      $plugins.innerHTML = '<div class="empty">没有安装插件。<br><br>ppcat plugin add &lt;目录或 zip&gt;</div>';
+      return;
+    }
+    for (const p of data.plugins) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      const badge = p.ok ? '<span class="badge ok">正常</span>'
+                         : '<span class="badge bad">已损坏</span>';
+      card.innerHTML =
+        '<div class="t"><span>' + escapeHtml(p.name) + ' ' + escapeHtml(p.version || '') + '</span>' + badge + '</div>' +
+        (p.description ? '<div class="d">' + escapeHtml(p.description) + '</div>' : '') +
+        (p.ui ? '<div class="d">有界面 · 点击打开</div>' : '<div class="d">只贡献能力</div>');
+      if (!p.ok) card.title = p.problem;
+      card.addEventListener('click', () => {
+        if (!p.ok) { appendSys(p.name + ' 无法加载：' + p.problem, 'err'); return; }
+        if (p.ui) openPluginPanel(p);
+        else appendSys(p.name + ' 没有界面面板，它只提供工具/技能/人设。', '');
+      });
+      $plugins.appendChild(card);
+    }
+  } catch (e) {}
+}
+
+async function loadSessions() {
+  try {
+    const data = await (await fetch('/api/sessions?ws=' + wsIndex)).json();
+    $sessions.innerHTML = '';
+    if (!data.sessions.length) { $sessions.innerHTML = '<div class="empty">这个工作区还没有会话</div>'; return; }
+    for (const s of data.sessions) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML =
+        '<div class="t"><span>' + escapeHtml(s.id) + '</span><span class="badge">' + s.turns + ' 轮</span></div>' +
+        '<div class="d">' + escapeHtml(s.first || '（空会话）') + '</div>' +
+        '<div class="d">' + when(s.updated) + '</div>';
+      card.addEventListener('click', () => openSession(s));
+      $sessions.appendChild(card);
+    }
+  } catch (e) {}
+}
+
+async function openSession(s) {
+  try {
+    const res = await fetch('/api/sessions/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ws: wsIndex, id: s.id }),
+    });
+    const data = await res.json();
+    if (!res.ok) { appendSys('打不开这个会话：' + (data.error || res.status), 'err'); return; }
+    sessionId = data.id;
+    $sid.textContent = s.id;
+    $log.innerHTML = '';
+    for (const m of data.transcript) {
+      if (m.role === 'tool') appendSys('→ ' + m.text, '');
+      else if (m.role === 'user') appendMessage('user', m.text);
+      else appendMessage('assistant', m.text);
+    }
+    appendSys('已载入历史会话，继续说话就是接着它聊。', 'ok');
+    scroll();
+  } catch (e) { appendSys('打开失败：' + e.message, 'err'); }
+}
+
+document.getElementById('newSession').addEventListener('click', () => {
+  sessionId = null;
+  $sid.textContent = '未开始';
+  $log.innerHTML = '';
+  appendSys('新会话。发送第一条消息时创建。', 'ok');
+});
+
+// ─── 预览 / 插件面板 ─────────────────────────────────────────────────────
+function closePanel() { $preview.classList.remove('on'); $pvStage.innerHTML = ''; }
+
+function preview(file) {
+  const src = '/api/file?path=' + encodeURIComponent(file.path) + '&ws=' + wsIndex;
+  $pvPath.textContent = file.path;
+  $pvOpen.href = src;
+  $pvStage.innerHTML = '';
+  if (file.kind === 'image') {
+    const img = document.createElement('img');
+    img.src = src;
+    $pvStage.appendChild(img);
+  } else if (file.kind === 'html') {
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-modals');
+    frame.src = src;
+    $pvStage.appendChild(frame);
+  } else {
+    fetch(src).then(r => r.text()).then(text => {
+      const pre = document.createElement('pre');
+      pre.textContent = text.length > 200000 ? text.slice(0, 200000) + '\n\n…（已截断）' : text;
+      $pvStage.appendChild(pre);
+    }).catch(() => { $pvStage.textContent = '读取失败'; });
+  }
+  $preview.classList.add('on');
+}
+
+// 插件界面跑在 sandbox 里（无 allow-same-origin），拿不到 cookie 也调不到 API。
+// 它只能通过 postMessage 请求宿主代劳——这条桥就是权限边界。
+let pluginFrame = null;
+function openPluginPanel(plugin) {
+  $pvPath.textContent = plugin.name + ' · 插件界面';
+  $pvOpen.href = '/plugin-ui/' + encodeURIComponent(plugin.name) + '/';
+  $pvStage.innerHTML = '';
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-scripts allow-forms');
+  frame.src = $pvOpen.href;
+  pluginFrame = frame;
+  $pvStage.appendChild(frame);
+  $preview.classList.add('on');
+}
+
+window.addEventListener('message', async (event) => {
+  if (!pluginFrame || event.source !== pluginFrame.contentWindow) return;
+  const msg = event.data || {};
+  if (msg.type === 'ppcat.hello') {
+    pluginFrame.contentWindow.postMessage({
+      type: 'ppcat.init',
+      workspace: wsIndex,
+      session: sessionId,
+    }, '*');
+    return;
+  }
+  if (msg.type === 'ppcat.call') {
+    const reply = (payload) => pluginFrame.contentWindow.postMessage(
+      Object.assign({ type: 'ppcat.result', id: msg.id }, payload), '*');
+    try {
+      const opts = { method: msg.method || 'GET', headers: {} };
+      if (typeof msg.raw === 'string') {
+        opts.headers['Content-Type'] = 'application/octet-stream';
+        opts.body = new TextEncoder().encode(msg.raw);
+      } else if (msg.body !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(msg.body);
+      }
+      // 只有这几个头允许插件指定，其中 X-Filename 是上传接口要的
+      if (msg.headers && typeof msg.headers === 'object') {
+        for (const k of ['X-Filename']) {
+          if (msg.headers[k]) opts.headers[k] = encodeURIComponent(String(msg.headers[k]));
+        }
+      }
+      opts.headers['X-Workspace'] = String(wsIndex);
+      const res = await fetch(msg.path, opts);
+      const text = await res.text();
+      let data = text;
+      try { data = JSON.parse(text); } catch (e) {}
+      reply({ ok: res.ok, status: res.status, data: data });
+    } catch (err) {
+      reply({ ok: false, status: 0, data: String(err) });
+    }
+    return;
+  }
+  if (msg.type === 'ppcat.insert') {
+    // 插件可以把文件路径之类的东西放进输入框
+    const text = String(msg.text || '');
+    if (text) { $input.value = ($input.value ? $input.value.trim() + ' ' : '') + text; $input.focus(); }
+  }
+});
+
+document.getElementById('pvClose').addEventListener('click', closePanel);
+$preview.addEventListener('click', (e) => { if (e.target === $preview) closePanel(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePanel(); });
+
+loadWorkspaces().then(() => { loadFiles(); loadSessions(); loadCommands(); });
+
+$input.focus();
+</script>
+</body>
+</html>

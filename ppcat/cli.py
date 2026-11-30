@@ -1,0 +1,779 @@
+"""The first shell.
+
+A shell does three things and nothing else:
+
+  1. turn its input into a `user.message`
+  2. turn the event stream into something a human can read
+  3. turn "stop" into `cancel.set()`
+
+Every `print` in this project lives in this file. That is the rule that keeps
+the kernel portable: if you find yourself wanting to print from `loop.py`, you
+actually want an event.
+"""
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+from .config import (
+    CONFIG_NAME,
+    DEFAULT_PERSONA,
+    LEGACY_CONFIG_NAMES,
+    Config,
+    find as find_config,
+    load as load_config,
+)
+from .pluginpkg import (
+    ALLOWED_PERMISSIONS,
+    PluginError,
+    install as install_plugin,
+    installed as installed_plugins,
+    read_manifest,
+    remove as remove_plugin,
+    verify as verify_plugin,
+)
+from .modelsettings import ModelSettings, from_namespace as settings_from_args
+from .hooks import Policy, stdin_approver
+from .plugins import PluginContext, describe as describe_plugins, load_plugins
+from .loop import Agent, CheckSpec, new_session, register_skill_tool
+from .log import SessionLog, read_events, render
+from .provider import DemoProvider, MockProvider, OpenAICompatProvider, Provider, Turn
+from .retry import RetryingProvider
+from .skills import SkillRegistry, build_system_prompt
+from .tools import CancelToken, default_tools
+
+def build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="ppcat",
+        description="A minimal, dependency-free agent harness: log-first, skills-on-demand.",
+    )
+    parser.add_argument("--version", action="version", version=f"ppcat agent {__version__}")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help=f"path to {CONFIG_NAME} (default: nearest one above cwd)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--workspace", default=".", help="tool sandbox root (default: .)")
+        p.add_argument("--persona", default=DEFAULT_PERSONA, help="who the agent is")
+        p.add_argument(
+            "--deny-tool",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help="refuse this tool entirely (repeatable)",
+        )
+        p.add_argument(
+            "--confirm-tool",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help="ask before running this tool (terminal only; repeatable)",
+        )
+        p.add_argument(
+            "--block-dangerous",
+            action="store_true",
+            help="refuse shell commands that look destructive (rm -rf, mkfs, dd, ...)",
+        )
+        p.add_argument(
+            "--plugin",
+            action="append",
+            default=[],
+            metavar="FILE",
+            help="load a plugin (repeatable). Plugins run with the agent's authority: no sandbox.",
+        )
+        p.add_argument("--skills", default=None, help="directory of skill .md files")
+        p.add_argument("--provider", default="demo", choices=["demo", "openai", "mock"])
+        p.add_argument("--model", default=None, help="model id (openai provider)")
+        p.add_argument("--base-url", default=None, help="OpenAI-compatible base URL")
+        p.add_argument(
+            "--max-tokens",
+            type=int,
+            default=8192,
+            help="output token cap per reply (default 8192; too low truncates file writes)",
+        )
+        p.add_argument(
+            "--api-key-env",
+            default="OPENAI_API_KEY",
+            help="environment variable holding the API key (default: OPENAI_API_KEY)",
+        )
+        p.add_argument(
+            "--env-file",
+            default=None,
+            help="extra KEY=VALUE file to load before resolving the API key",
+        )
+        p.add_argument("--auto-summarize", default=None, action="store_true",
+                       help="force model-summary compaction on")
+        p.add_argument("--no-summarize", dest="auto_summarize", action="store_false",
+                       help="disable model-summary compaction")
+        p.add_argument("--max-steps", type=int, default=12)
+        p.add_argument(
+            "--check",
+            default=None,
+            metavar="CMD",
+            help="command that must pass before the turn is accepted (e.g. 'node verify.js index.html')",
+        )
+        p.add_argument(
+            "--check-rounds",
+            type=int,
+            default=3,
+            help="repair rounds after a failed check (default 3)",
+        )
+        p.add_argument(
+            "--lazy-tools",
+            choices=["auto", "on", "off"],
+            default="auto",
+            help="mount tool schemas on demand instead of always (auto: only when it pays)",
+        )
+        p.add_argument(
+            "--retries",
+            type=int,
+            default=3,
+            help="attempts per model call for retryable failures (default 3, 1 disables)",
+        )
+        p.add_argument("--token-limit", type=int, default=12_000)
+        p.add_argument(
+            "--inject-all-skills",
+            action="store_true",
+            help="put every skill body in the system prompt (slow mode, for A/B testing)",
+        )
+        p.add_argument("--quiet", action="store_true", help="no streaming text")
+
+    run = sub.add_parser("run", help="start a new session")
+    run.add_argument("message", nargs="+")
+    common(run)
+
+    resume = sub.add_parser("resume", help="continue a session from its log, optionally with a new instruction")
+    resume.add_argument("log")
+    resume.add_argument("message", nargs="*", help="new instruction (omit to only re-run pending tool calls)")
+    common(resume)
+
+    replay = sub.add_parser("replay", help="render a session log")
+    replay.add_argument("log")
+
+    sub.add_parser("tools", help="list registered tools")
+
+    skills_cmd = sub.add_parser("skills", help="list skills found in a directory")
+    skills_cmd.add_argument("--skills", required=True)
+
+    plugin = sub.add_parser("plugin", help="install and inspect plugin packages")
+    plugin_sub = plugin.add_subparsers(dest="plugin_command", required=True)
+
+    plugin_add = plugin_sub.add_parser("add", help="install a plugin directory or .zip")
+    plugin_add.add_argument("source")
+    plugin_add.add_argument("--yes", action="store_true", help="accept risky permissions")
+    plugin_add.add_argument("--force", action="store_true", help="reinstall over changed files (local dev)")
+
+    plugin_sub.add_parser("list", help="list installed plugins")
+
+    plugin_info = plugin_sub.add_parser("info", help="show a plugin's manifest and permissions")
+    plugin_info.add_argument("name")
+
+    plugin_rm = plugin_sub.add_parser("remove", help="uninstall a plugin")
+    plugin_rm.add_argument("name")
+    plugin_rm.add_argument("--yes", action="store_true")
+
+    doctor = sub.add_parser("doctor", help="report what this machine can and cannot do")
+
+    init = sub.add_parser("init", help="write a starter ppcat.toml and an example skill")
+    init.add_argument("dir", nargs="?", default=".", help="where to write (default: .)")
+    init.add_argument("--force", action="store_true", help="overwrite an existing config")
+
+    report = sub.add_parser("report", help="turn session logs into a usage record")
+    report.add_argument("path", help="a session .jsonl, or a directory of them")
+    report.add_argument("--json", action="store_true")
+    report.add_argument("--price-in", type=float, default=0.28)
+    report.add_argument("--price-out", type=float, default=1.10)
+
+    web = sub.add_parser("web", help="serve the Web shell (second shell, same kernel)")
+    web.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to allow other machines")
+    web.add_argument("--port", type=int, default=8791)
+    web.add_argument("--token", default=None, help="shared secret; generated automatically for non-loopback hosts")
+    web.add_argument(
+        "--extra-workspace",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="an additional workspace to browse (repeatable)",
+    )
+    common(web)
+
+    return parser
+
+
+def _resolve_plugin(spec: str, workspace: Path) -> Path:
+    """A --plugin value is a local path, or the name of an installed package."""
+    candidate = Path(spec).expanduser()
+    if candidate.exists():
+        return candidate if candidate.is_dir() else candidate
+    entry, reason = verify_plugin(spec)
+    if entry is None:
+        raise PluginError(reason)
+    return entry
+
+
+def _apply_policy(args: argparse.Namespace, tools, settings=None) -> Policy | None:
+    """Attach the approval gate to a tool registry, if any rule is configured."""
+    deny = list(getattr(args, "deny_tool", []) or [])
+    confirm = list(getattr(args, "confirm_tool", []) or [])
+    dangerous = bool(getattr(args, "block_dangerous", False))
+    if settings is not None:
+        deny += [d for d in settings.deny_tools if d not in deny]
+        confirm += [c for c in settings.confirm_tools if c not in confirm]
+        dangerous = dangerous or settings.block_dangerous
+    if not (deny or confirm or dangerous):
+        return None
+    policy = Policy(
+        deny=deny,
+        ask=confirm,
+        dangerous=dangerous,
+        approver=stdin_approver if confirm else None,
+    )
+    tools.policy = policy
+    print(f"[policy] deny={deny or '-'} ask={confirm or '-'} dangerous={dangerous}", file=sys.stderr)
+    return policy
+
+
+def _apply_plugins(args: argparse.Namespace, tools, skills, workspace: Path) -> str:
+    """Load plugins, then fold any persona lines they added into args.persona."""
+    specs = list(getattr(args, "plugin", []) or [])
+    if not specs:
+        return args.persona
+    paths: list[str] = []
+    for spec in specs:
+        try:
+            resolved = _resolve_plugin(spec, workspace)
+        except PluginError as exc:
+            print(f"[plugins] {spec}: REFUSED — {exc}", file=sys.stderr)
+            continue
+        if resolved.is_dir():
+            # a package directory: load its entry file
+            try:
+                manifest = read_manifest(resolved)
+            except PluginError as exc:
+                print(f"[plugins] {spec}: REFUSED — {exc}", file=sys.stderr)
+                continue
+            paths.append(str((resolved / manifest.entry).resolve()))
+        else:
+            paths.append(str(resolved))
+    ctx = PluginContext(
+        tools=tools,
+        skills=skills,
+        workspace=workspace,
+        before_tool=getattr(tools, "before_hooks", []),
+        after_tool=getattr(tools, "after_hooks", []),
+    )
+    loaded = load_plugins(paths, ctx)
+    if loaded:
+        print("[plugins]\n" + describe_plugins(loaded), file=sys.stderr)
+    if ctx.persona_suffixes:
+        args.persona = args.persona + "\n\n" + "\n".join(f"- {line}" for line in ctx.persona_suffixes)
+    return args.persona
+
+
+def _load_skills(args: argparse.Namespace) -> SkillRegistry:
+    skills = SkillRegistry()
+    if args.skills:
+        found = skills.load_dir(Path(args.skills))
+        print(f"[skills] loaded {found} from {args.skills}", file=sys.stderr)
+    return skills
+
+
+LAZY_TOOL_CROSSOVER = 8
+
+
+def _maybe_lazy(tools, mode: str) -> tuple[object, str]:
+    """Decide whether lazy mounting pays for THIS registry.
+
+    Measured (bench/tool_lazy_bench.py): a loader is not free -- its catalog
+    costs about as much as two or three short tool schemas, and it costs one
+    extra round trip because the model must mount before it can act. Below the
+    crossover, always-on schemas are genuinely cheaper.
+    """
+    count = len(tools.names())
+    want = mode == "on" or (mode == "auto" and count >= LAZY_TOOL_CROSSOVER)
+    if not want:
+        reason = (
+            f"{count} 个工具 < 临界值 {LAZY_TOOL_CROSSOVER}，常驻完整 schema 更便宜"
+            if mode == "auto"
+            else "已强制关闭"
+        )
+        return tools, reason
+    tools.mark_dormant()
+    reason = (
+        f"已强制开启按需挂载（{count} 个工具，多一次往返）"
+        if mode == "on"
+        else f"{count} 个工具 ≥ 临界值 {LAZY_TOOL_CROSSOVER}，改为按需挂载"
+    )
+    return tools, reason
+
+
+def _make_provider(args: argparse.Namespace, log=None) -> Provider:
+    provider = _base_provider(args)
+    if args.retries > 1:
+
+        def on_retry(attempt: int, delay: float, message: str) -> None:
+            # A retry is a real cost (time and money) that would otherwise be
+            # invisible in the log. Record it where the report can find it.
+            if log is not None:
+                log.append(
+                    "retry",
+                    {"attempt": attempt, "delay_s": round(delay, 2), "message": message[:300]},
+                    durable=True,
+                )
+            print(
+                f"\n·· [retry] 第 {attempt} 次失败，{delay:.1f}s 后重试：{message[:90]}",
+                file=sys.stderr,
+            )
+
+        provider = RetryingProvider(provider, attempts=args.retries, on_retry=on_retry)
+    return provider
+
+
+def _base_provider(args: argparse.Namespace) -> Provider:
+    if args.provider == "openai":
+        model = args.model or "gpt-4o-mini"
+        return OpenAICompatProvider(
+            model=model,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            max_tokens=args.max_tokens,
+        )
+    if args.provider == "mock":
+        return MockProvider([Turn(text="（mock 模式：没有脚本，直接回答）")])
+    return DemoProvider()
+
+
+def _make_sink(quiet: bool):
+    def sink(kind: str, data: dict) -> None:
+        if kind == "text" and not quiet:
+            sys.stdout.write(data["text"])
+            sys.stdout.flush()
+        elif kind == "tool_call" and not quiet:
+            sys.stdout.write(f"\n·· {data['name']}({_short(data['arguments'])})\n")
+            sys.stdout.flush()
+        elif kind == "compaction" and not quiet:
+            sys.stdout.write(
+                f"\n·· [compaction] {data['before_tokens']} → {data['after_tokens']} tokens"
+                f" ({', '.join(data['actions'])})\n"
+            )
+            sys.stdout.flush()
+        elif kind == "resume" and not quiet:
+            sys.stdout.write(f"\n·· [resume] re-running {data['pending_calls']} tool call(s)\n")
+            sys.stdout.flush()
+
+    return sink
+
+
+def _short(value, limit: int = 90) -> str:
+    text = " ".join(str(value).split())
+    return text[: limit - 1] + "…" if len(text) > limit else text
+
+
+def _wire_cancel() -> CancelToken:
+    cancel = CancelToken()
+
+    def handler(signum, frame):  # noqa: ARG001
+        if cancel.is_set():
+            print("\n[已强制退出，日志已落盘，可用 resume 续跑]", file=sys.stderr)
+            raise SystemExit(130)
+        cancel.set("user")
+        print("\n[收到中断：在下一个步边界停止… 再按一次强退]", file=sys.stderr)
+
+    signal.signal(signal.SIGINT, handler)
+    return cancel
+
+
+def _summarize(result, started: float) -> None:
+    secs = time.monotonic() - started
+    print(
+        f"\n\n[stop={result.stop_reason} steps={result.steps} "
+        f"tools={result.tool_calls} "
+        f"in={result.prompt_tokens} out={result.completion_tokens} "
+        f"{secs:.2f}s]",
+        file=sys.stderr,
+    )
+    print(f"[log] {result.session_id}", file=sys.stderr)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    workspace = Path(args.workspace).resolve()
+    skills = _load_skills(args)
+    from .plat import data_dir
+
+    session_dir = data_dir(workspace) / "sessions"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    log_path = session_dir / f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+
+    extra = skills.full_text() if args.inject_all_skills else ""
+    log = new_session(
+        log_path,
+        persona=args.persona,
+        skills=skills,
+        model=getattr(args, "model", None) or args.provider,
+        extra_prompt=extra,
+    )
+    tools = default_tools(workspace)
+    if len(skills):
+        register_skill_tool(tools, skills)
+    _apply_plugins(args, tools, skills, workspace)
+    _apply_policy(args, tools)
+    tools, lazy_reason = _maybe_lazy(tools, args.lazy_tools)
+    print(f"[tools] {lazy_reason}", file=sys.stderr)
+
+    agent = Agent(
+        provider=_make_provider(args, log),
+        tools=tools,
+        log=log,
+        max_steps=args.max_steps,
+        token_limit=args.token_limit,
+        cancel=_wire_cancel(),
+        on_event=_make_sink(args.quiet),
+        auto_summarize=args.auto_summarize is not False,
+        check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
+    )
+    started = time.monotonic()
+    try:
+        result = agent.run(" ".join(args.message))
+    except Exception as exc:  # noqa: BLE001 - the shell reports, the kernel decides
+        print(f"\n[error] {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"[log] {log_path}", file=sys.stderr)
+        return 1
+    finally:
+        log.close()
+    _summarize(result, started)
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    workspace = Path(args.workspace).resolve()
+    skills = _load_skills(args)
+    log_path = Path(args.log)
+    log = SessionLog.load(log_path)
+    if not log.events:
+        print(f"[error] empty log: {log_path}", file=sys.stderr)
+        return 1
+    tools = default_tools(workspace)
+    if len(skills):
+        register_skill_tool(tools, skills)
+    _apply_plugins(args, tools, skills, workspace)
+    _apply_policy(args, tools)
+    tools, lazy_reason = _maybe_lazy(tools, args.lazy_tools)
+    print(f"[tools] {lazy_reason}", file=sys.stderr)
+    agent = Agent(
+        provider=_make_provider(args, log),
+        tools=tools,
+        log=log,
+        max_steps=args.max_steps,
+        token_limit=args.token_limit,
+        cancel=_wire_cancel(),
+        on_event=_make_sink(args.quiet),
+        auto_summarize=args.auto_summarize is not False,
+        check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
+    )
+    follow_up = " ".join(args.message).strip() if args.message else None
+    started = time.monotonic()
+    try:
+        result = agent.run(follow_up)
+    finally:
+        log.close()
+    print(f"\n[resumed from] {log_path}", file=sys.stderr)
+    _summarize(result, started)
+    return 0
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    path = Path(args.log)
+    events = read_events(path)
+    print(render(events))
+    print(f"\n[{len(events)} events from {path}]", file=sys.stderr)
+    end = None
+    for event in reversed(events):
+        if event.kind == "loop.end":
+            end = event.data
+            break
+    if end:
+        print(
+            f"[last turn] reason={end.get('reason')} steps={end.get('steps')} "
+            f"in={end.get('prompt_tokens')} out={end.get('completion_tokens')}",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Answer "will this actually run here?" without guessing."""
+    from . import __version__
+    from . import tomlfx
+    from .plat import platform_summary, shell_hint, unix_tools_available
+
+    info = platform_summary()
+    print(f"ppcat agent   {__version__}")
+    print(f"python        {info['python']}")
+    print(f"platform      {info['platform']}")
+    print(f"shell         {info['shell']}")
+    print(f"home          {info['home']}")
+    print(f"toml          {'tomllib（原生）' if tomlfx.has_native() else 'tomlfx 子集解析（3.9/3.10）'}")
+    print(f"unix tools    {'可用' if unix_tools_available() else '不可用'}")
+    hint = shell_hint()
+    if hint:
+        print()
+        print(hint)
+    if not unix_tools_available():
+        print()
+        print("提示：bash 工具在这个平台上走 cmd.exe，grep/sed/find 通常不存在。")
+        print("      agent 的 system prompt 已经包含了这条提醒。")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    from .config import STARTER_CONFIG, STARTER_SKILL
+
+    target = Path(args.dir).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    config_path = target / CONFIG_NAME
+    if config_path.exists() and not args.force:
+        print(f"config already exists: {config_path}\n(use --force to overwrite)", file=sys.stderr)
+        return 1
+    config_path.write_text(STARTER_CONFIG, encoding="utf-8")
+    skills_dir = target / "skills"
+    skills_dir.mkdir(exist_ok=True)
+    skill_path = skills_dir / "hello.md"
+    if not skill_path.exists():
+        skill_path.write_text(STARTER_SKILL, encoding="utf-8")
+
+    print(f"wrote {config_path}")
+    print(f"wrote {skill_path}")
+    print()
+    print("下一步：")
+    print(f'  cd {target}')
+    print('  ppcat run "列一下当前目录，用一句话告诉我这是什么项目"   # 用脚本模型，不需要 key')
+    print('  ppcat report .ppcat/sessions                        # 看这一轮花了多少')
+    print()
+    print("接真模型：编辑 ppcat.toml 的 [agent]，或者直接加命令行参数：")
+    print('  ppcat run "..." --provider openai --model <name> --base-url <url> --api-key-env <ENV>')
+    return 0
+
+
+def cmd_plugin(args: argparse.Namespace) -> int:
+    from . import __version__
+
+    command = args.plugin_command
+    if command == "add":
+        try:
+            manifest, path, replaced = install_plugin(
+                args.source, confirm=args.yes, ppcat_version=__version__, force=args.force
+            )
+        except PluginError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
+        print(f"{'replaced' if replaced else 'installed'} {manifest.name} {manifest.version} -> {path}")
+        if manifest.description:
+            print(f"  {manifest.description}")
+        if manifest.author:
+            print(f"  author: {manifest.author}")
+        perms = manifest.describe_permissions()
+        if perms:
+            print("  它声明自己能：")
+            for line in perms:
+                print(f"    - {line}")
+            print("  （声明不等于强制：插件与 agent 同进程，只能靠你审过再装）")
+        return 0
+
+    if command == "list":
+        data = installed_plugins()
+        if not data:
+            print("没有安装任何插件。")
+            return 0
+        for name, entry in sorted(data.items()):
+            perms = ",".join(entry.get("permissions") or []) or "-"
+            print(f"  {name:<20} {entry.get('version',''):<10} [{perms}]  {entry.get('path','')}")
+        return 0
+
+    if command == "info":
+        data = installed_plugins().get(args.name)
+        if not data:
+            print(f"{args.name} is not installed", file=sys.stderr)
+            return 1
+        entry_file, reason = verify_plugin(args.name)
+        print(f"name        {args.name}")
+        print(f"version     {data.get('version')}")
+        print(f"path        {data.get('path')}")
+        print(f"source      {data.get('source')}")
+        print(f"installed   {data.get('installed_at')}")
+        print(f"integrity   {'ok' if entry_file else 'FAILED — ' + reason}")
+        for perm in data.get("permissions") or []:
+            print(f"permission  {perm} —— {ALLOWED_PERMISSIONS.get(perm, '?')}")
+        return 0
+
+    if command == "remove":
+        if not args.yes:
+            print("use --yes to confirm removal", file=sys.stderr)
+            return 1
+        removed = remove_plugin(args.name)
+        print(f"{'removed' if removed else 'not installed'}: {args.name}")
+        return 0 if removed else 1
+
+    return 2
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    from .report import analyze, analyze_dir, render, to_json
+
+    path = Path(args.path)
+    reports = analyze_dir(path) if path.is_dir() else [analyze(path)]
+    if args.json:
+        print(to_json(reports, args.price_in, args.price_out))
+    else:
+        print(render(reports, args.price_in, args.price_out))
+    return 0 if reports else 1
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    from .web import serve
+
+    server = serve(
+        workspace=Path(args.workspace),
+        workspaces=[Path(args.workspace)] + [Path(w) for w in args.extra_workspace],
+        plugins=[str(_resolve_plugin(spec, Path(args.workspace))) for spec in (args.plugin or [])],
+        settings=settings_from_args(args),
+        config_path=getattr(args, "config_path", None),
+        host=args.host,
+        port=args.port,
+        skills_dir=args.skills,
+        provider_factory=lambda log: _make_provider(args, log),
+        token_limit=args.token_limit,
+        lazy_tools=args.lazy_tools,
+        crossover=LAZY_TOOL_CROSSOVER,
+        token=args.token,
+        model_label=(
+            args.provider if args.provider in ("demo", "mock")
+            else f"{args.provider}/{args.model or 'default'}"
+        ),
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[web] stopped")
+    finally:
+        server.server_close()
+    return 0
+
+
+def cmd_tools(args: argparse.Namespace) -> int:
+    registry = default_tools(".")
+    for name in registry.names():
+        print(name)
+    return 0
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    skills = SkillRegistry()
+    found = skills.load_dir(Path(args.skills))
+    print(f"{found} skills, {skills.total_chars()} chars of body text\n")
+    print(skills.catalog())
+    return 0
+
+
+def load_env_file(path: str | None) -> int:
+    """Minimal KEY=VALUE loader. Shell `source` is not portable, a parser is."""
+    if not path:
+        return 0
+    file = Path(path)
+    if not file.exists():
+        print(f"[warn] env file not found: {path}", file=sys.stderr)
+        return 0
+    loaded = 0
+    for line in file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key and key not in os.environ:
+            os.environ[key] = value.strip().strip("\"'")
+            loaded += 1
+    return loaded
+
+
+def apply_defaults(parser: argparse.ArgumentParser, defaults: dict) -> None:
+    """Apply config defaults to the parsers that actually own the arguments.
+
+    A subparser's own default shadows anything set on the parent, so
+    `parser.set_defaults(provider="openai")` silently does nothing once the
+    `run` subparser defines `--provider` with default="demo". The fix is to push
+    the defaults down to every subparser. This bug only showed up when a real
+    config was loaded end to end -- unit tests of the parser alone would miss it.
+    """
+    if not defaults:
+        return
+    parser.set_defaults(**defaults)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                sub.set_defaults(**defaults)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Phase 1: locate the config, so its values can become argparse defaults.
+    # Command-line flags then win by construction, with no "was it set?" checks.
+    probe = argparse.ArgumentParser(add_help=False)
+    probe.add_argument("--config", default=None)
+    probe.add_argument("--workspace", default=None)
+    known, _ = probe.parse_known_args(argv)
+    config_path = find_config(known.config)
+    if config_path is None and known.workspace:
+        # `ppcat --workspace proj run ...` should use proj's config. Searching
+        # only upward from cwd silently fell back to defaults.
+        base = Path(known.workspace).expanduser()
+        for name in (CONFIG_NAME, *LEGACY_CONFIG_NAMES):
+            candidate = base / name
+            if candidate.is_file():
+                config_path = candidate
+                break
+    config = Config()
+    if config_path is not None:
+        try:
+            config = load_config(config_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] cannot read {config_path}: {exc}", file=sys.stderr)
+
+    parser = build_parser()
+    if config.values:
+        apply_defaults(parser, config.as_defaults())
+        print(f"[config] {config.path}", file=sys.stderr)
+    args = parser.parse_args(argv)
+    # hand the resolved config location to subcommands (the settings page needs
+    # to know exactly which file it is editing)
+    args.config_path = str(config.path) if config.path else None
+    if load_env_file(getattr(args, "env_file", None)):
+        print(f"[env] loaded {args.env_file}", file=sys.stderr)
+    handlers = {
+        "run": cmd_run,
+        "resume": cmd_resume,
+        "replay": cmd_replay,
+        "tools": cmd_tools,
+        "skills": cmd_skills,
+        "doctor": cmd_doctor,
+        "init": cmd_init,
+        "plugin": cmd_plugin,
+        "report": cmd_report,
+        "web": cmd_web,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
