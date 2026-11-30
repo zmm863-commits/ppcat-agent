@@ -20,6 +20,7 @@ import os
 import subprocess
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -210,12 +211,33 @@ class ToolRegistry:
                 runnable.append(i)
 
         if runnable:
-            with ThreadPoolExecutor(max_workers=min(self.max_parallel, len(runnable))) as pool:
-                futures = {
-                    i: pool.submit(self._run_one, calls[i]) for i in runnable
-                }
+            # No `with` block: its __exit__ calls shutdown(wait=True), which
+            # blocks until every worker returns -- making the per-tool timeout
+            # meaningless for a tool that never returns.
+            pool = ThreadPoolExecutor(max_workers=min(self.max_parallel, len(runnable)))
+            try:
+                futures = {i: pool.submit(self._run_one, calls[i]) for i in runnable}
                 for i, future in futures.items():
-                    results[i] = future.result()
+                    call = calls[i]
+                    tool = self._tools.get(str(call.get("name") or ""))
+                    limit = getattr(tool, "timeout_s", None) if tool else None
+                    try:
+                        results[i] = future.result(timeout=limit)
+                    except FuturesTimeout:
+                        # The thread is abandoned, not killed: Python cannot
+                        # interrupt a running callable. Say so, don't hide it.
+                        results[i] = ToolResult(
+                            call_id=str(call.get("id") or f"call_{i}"),
+                            name=str(call.get("name") or "?"),
+                            content=(
+                                f"ERROR: tool {call.get('name')!r} timed out after {limit}s. "
+                                f"The call was abandoned and may still be running in the "
+                                f"background; reduce the work per call."
+                            ),
+                            is_error=True,
+                        )
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
         return [r for r in results if r is not None]
 

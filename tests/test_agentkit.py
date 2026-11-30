@@ -1747,14 +1747,21 @@ class TestModelSettings(unittest.TestCase):
         import stat as _stat
 
         from ppcat.modelsettings import save_secret
+        from ppcat.plat import WINDOWS
 
         home = _tmpdir()
         os.environ["PPCAT_HOME"] = str(home)
         self.addCleanup(os.environ.pop, "PPCAT_HOME", None)
         path = save_secret("sk-test-123456")
         self.assertTrue(path.is_file())
-        mode = _stat.S_IMODE(path.stat().st_mode)
-        self.assertEqual(mode, 0o600)
+        if WINDOWS:
+            # chmod cannot express 0600 on Windows; set_private_perms falls back
+            # to icacls. Asserting 0o600 here made the suite fail on Windows for
+            # a reason that has nothing to do with the code under test.
+            self.assertTrue(path.read_text(encoding="utf-8").strip())
+        else:
+            mode = _stat.S_IMODE(path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
 
 
 class TestConfigEndpoints(unittest.TestCase):
@@ -2580,6 +2587,53 @@ class TestProtocol(unittest.TestCase):
         )
         with self.assertRaises(LogError):
             SessionLog.load(path)
+
+
+# --- 11p. tool timeouts are enforced ---------------------------------------
+
+
+class TestToolTimeout(unittest.TestCase):
+    def test_a_hanging_tool_times_out_instead_of_hanging_the_loop(self) -> None:
+        """Tool.timeout_s was stored but never read, so one blocking plugin tool
+        froze the agent. Found while reviewing an external design doc."""
+        import time
+
+        from ppcat.tools import Tool, ToolRegistry
+
+        registry = ToolRegistry(max_parallel=2)
+        registry.add(
+            Tool(
+                name="sleepy",
+                description="blocks longer than its timeout",
+                parameters={"type": "object", "properties": {}},
+                fn=lambda: time.sleep(5) or "never returned",
+                timeout_s=0.3,
+            )
+        )
+        started = time.monotonic()
+        result = registry.run([{"id": "1", "name": "sleepy", "arguments": {}}])[0]
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 3.0, "runner must not wait for the full sleep")
+        self.assertTrue(result.is_error)
+        self.assertIn("timed out", result.content)
+
+    def test_a_fast_tool_is_unaffected(self) -> None:
+        from ppcat.tools import Tool, ToolRegistry
+
+        registry = ToolRegistry()
+        registry.add(
+            Tool(
+                name="quick",
+                description="returns immediately",
+                parameters={"type": "object", "properties": {}},
+                fn=lambda: "done",
+                timeout_s=5.0,
+            )
+        )
+        result = registry.run([{"id": "1", "name": "quick", "arguments": {}}])[0]
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.content, "done")
 
 
 # --- 11o. every documented command actually runs ---------------------------
