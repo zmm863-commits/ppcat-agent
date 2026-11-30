@@ -34,6 +34,7 @@ from .pluginpkg import (
     PluginError,
     install as install_plugin,
     installed as installed_plugins,
+    pack as pack_plugin,
     read_manifest,
     remove as remove_plugin,
     verify as verify_plugin,
@@ -193,6 +194,9 @@ def build_parser() -> argparse.ArgumentParser:
     plugin_rm.add_argument("name")
     plugin_rm.add_argument("--yes", action="store_true")
 
+    plugin_pack = plugin_sub.add_parser("pack", help="zip an installed plugin for sharing")
+    plugin_pack.add_argument("name")
+
     doctor = sub.add_parser("doctor", help="report what this machine can and cannot do")
 
     init = sub.add_parser("init", help="write a starter ppcat.toml and an example skill")
@@ -254,11 +258,17 @@ def _apply_policy(args: argparse.Namespace, tools, settings=None) -> Policy | No
     return policy
 
 
-def _apply_plugins(args: argparse.Namespace, tools, skills, workspace: Path) -> str:
-    """Load plugins, then fold any persona lines they added into args.persona."""
+def _apply_plugins(args: argparse.Namespace, tools, skills, workspace: Path) -> str | None:
+    """Load plugins, then fold any persona lines they added into args.persona.
+
+    Not every subcommand has a persona: `tools` only lists what would be
+    available, so it has no --persona flag. Assuming the attribute exists made
+    `ppcat tools --plugin <name>` crash for any plugin that adds a persona line.
+    """
+    persona = getattr(args, "persona", None)
     specs = list(getattr(args, "plugin", []) or [])
     if not specs:
-        return args.persona
+        return persona
     paths: list[str] = []
     for spec in specs:
         try:
@@ -286,9 +296,10 @@ def _apply_plugins(args: argparse.Namespace, tools, skills, workspace: Path) -> 
     loaded = load_plugins(paths, ctx)
     if loaded:
         print("[plugins]\n" + describe_plugins(loaded), file=sys.stderr)
-    if ctx.persona_suffixes:
-        args.persona = args.persona + "\n\n" + "\n".join(f"- {line}" for line in ctx.persona_suffixes)
-    return args.persona
+    if ctx.persona_suffixes and persona is not None:
+        persona = persona + "\n\n" + "\n".join(f"- {line}" for line in ctx.persona_suffixes)
+        args.persona = persona
+    return persona
 
 
 def _load_skills(args: argparse.Namespace) -> SkillRegistry:
@@ -664,6 +675,15 @@ def cmd_plugin(args: argparse.Namespace) -> int:
         removed = remove_plugin(args.name)
         print(f"{'removed' if removed else 'not installed'}: {args.name}")
         return 0 if removed else 1
+
+    if command == "pack":
+        try:
+            target = pack_plugin(args.name, Path.cwd() / "dist")
+        except PluginError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
+        print(f"{target} ({target.stat().st_size} bytes)")
+        return 0
 
     return 2
 

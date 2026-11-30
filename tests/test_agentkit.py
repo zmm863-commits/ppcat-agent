@@ -1519,6 +1519,36 @@ class TestPluginPackages(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertFalse(pkg.remove("gone"))
 
+    def test_pack_zip_has_files_at_root(self) -> None:
+        import ppcat.pluginpkg as pkg
+        import zipfile
+
+        self._pkg()
+        pkg.install(str(self.src))
+        out = _tmpdir()
+        target = pkg.pack("demo", out / "dist")
+        self.assertEqual(target.name, "demo-1.0.0.zip")
+        self.assertTrue(target.is_file())
+        with zipfile.ZipFile(target) as zf:
+            names = zf.namelist()
+            self.assertIn("plugin.toml", names)
+            self.assertIn("plugin.py", names)
+
+    def test_pack_missing_plugin_raises(self) -> None:
+        import ppcat.pluginpkg as pkg
+
+        with self.assertRaises(pkg.PluginError):
+            pkg.pack("nope", _tmpdir())
+
+    def test_pack_tampered_plugin_raises(self) -> None:
+        import ppcat.pluginpkg as pkg
+
+        self._pkg()
+        pkg.install(str(self.src))
+        (pkg.plugins_dir() / "demo-1.0.0" / "plugin.py").write_text("pass\n", encoding="utf-8")
+        with self.assertRaises(pkg.PluginError):
+            pkg.pack("demo", _tmpdir())
+
 
 # --- 11e. slash commands --------------------------------------------------
 
@@ -2550,6 +2580,71 @@ class TestProtocol(unittest.TestCase):
         )
         with self.assertRaises(LogError):
             SessionLog.load(path)
+
+
+# --- 11o. every documented command actually runs ---------------------------
+
+
+class TestCliCommandsRun(unittest.TestCase):
+    """The commands in README/CONTRIBUTING must not crash.
+
+    `ppcat tools --plugin <name>` was documented, tested by hand once with a
+    plugin that adds no persona, and shipped broken: a plugin that DOES add one
+    made it raise AttributeError. Documented commands are part of the contract.
+    """
+
+    def test_tools_with_a_persona_plugin_does_not_crash(self) -> None:
+        from ppcat.cli import main
+
+        pkg = _tmpdir() / "withpersona"
+        pkg.mkdir()
+        (pkg / "plugin.toml").write_text(
+            '[plugin]\nname = "withpersona"\nversion = "1.0.0"\nentry = "plugin.py"\npermissions = []\n',
+            encoding="utf-8",
+        )
+        (pkg / "plugin.py").write_text(
+            "def register(ctx):\n"
+            "    ctx.add_persona_line('always be nice')\n"
+            "    ctx.add_tool('hello', 'say hi', {'type': 'object', 'properties': {}}, lambda: 'hi')\n",
+            encoding="utf-8",
+        )
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["tools", "--plugin", str(pkg)])
+        self.assertEqual(code, 0)
+        self.assertIn("hello", out.getvalue())
+
+    def test_tools_without_plugin_still_works(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["tools"])
+        self.assertEqual(code, 0)
+        self.assertIn("bash", out.getvalue())
+
+    def test_every_subcommand_help_exits_cleanly(self) -> None:
+        """A parser-level break in any subcommand is a broken product."""
+        from ppcat.cli import build_parser
+
+        parser = build_parser()
+        subparsers = [
+            action for action in parser._actions
+            if isinstance(action, __import__("argparse")._SubParsersAction)
+        ]
+        self.assertTrue(subparsers, "no subparsers found")
+        names = sorted(subparsers[0].choices)
+        self.assertIn("tools", names)
+        for name in names:
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args([name, "--help"])
+            self.assertEqual(ctx.exception.code, 0, name)
 
 
 # --- 11n. change audit ----------------------------------------------------
