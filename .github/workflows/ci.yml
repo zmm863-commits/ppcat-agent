@@ -12,11 +12,19 @@ permissions:
 jobs:
   kernel:
     name: 内核测试 (Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.11", "3.12"]
+        include:
+          # ubuntu-latest is 26.04 now and no longer ships 3.9; the oldest
+          # interpreter we promise to support needs an older image.
+          - python: "3.9"
+            os: ubuntu-22.04
+          - python: "3.11"
+            os: ubuntu-latest
+          - python: "3.12"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
