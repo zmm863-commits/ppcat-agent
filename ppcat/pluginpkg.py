@@ -302,6 +302,29 @@ def verify(name: str) -> tuple[Path | None, str]:
     return root / entry["entry"], ""
 
 
+def pack(name: str, out_dir: str | Path) -> Path:
+    """Zip an installed plugin into out_dir for sharing (upload, send, ...).
+
+    Verifies the install first: a corrupted or tampered plugin must not become
+    an artifact. The archive holds the plugin's files at its root (no extra
+    folder), so `plugin add` on the zip works as-is.
+    """
+    entry_file, reason = verify(name)
+    if entry_file is None:
+        raise PluginError(reason)
+    root = Path(entry_file).parent
+    manifest = read_manifest(root)
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / f"{manifest.name}-{manifest.version}.zip"
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(root))
+    return target
+
+
 def installed() -> dict[str, Any]:
     return _load_lock()
 
