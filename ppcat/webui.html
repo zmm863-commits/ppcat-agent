@@ -954,7 +954,31 @@ document.getElementById('pvClose').addEventListener('click', closePanel);
 $preview.addEventListener('click', (e) => { if (e.target === $preview) closePanel(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePanel(); });
 
-loadWorkspaces().then(() => { loadFiles(); loadSessions(); loadCommands(); });
+// 令牌交换：URL fragment 里的 token 用一次就换 cookie，然后从地址栏抹掉。
+// 用 fragment 而不是 ?t=，是为了让令牌永远不进服务端日志、代理日志和 Referer。
+async function bootstrapAuth() {
+  const match = (location.hash || '').match(/[#&]t=([^&]+)/);
+  if (!match) return true;
+  const token = decodeURIComponent(match[1]);
+  try {
+    const res = await fetch('/api/auth', { headers: { 'X-Ppcat-Token': token } });
+    // 无论成败都抹掉 fragment：失败的令牌留在地址栏只会被复制传播
+    history.replaceState(null, '', location.pathname + location.search);
+    if (!res.ok) {
+      document.getElementById('log').innerHTML =
+        '<div class="sys err">令牌无效或已失效。请重新运行 <code>ppcat web</code> 并打开它打印的地址。</div>';
+      return false;
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+bootstrapAuth().then((ok) => {
+  if (!ok) return;
+  loadWorkspaces().then(() => { loadFiles(); loadSessions(); loadCommands(); });
+});
 
 $input.focus();
 </script>

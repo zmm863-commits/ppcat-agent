@@ -50,7 +50,19 @@ UI_PATH = Path(__file__).with_name("webui.html")
 # agent read, and dotfiles are the user's business.
 MAX_UPLOAD = 25 * 1024 * 1024
 SKIP_DIRS = {".ppcat", ".agentkit", ".git", "__pycache__", "node_modules", ".venv", "venv"}
-SKIP_FILES = {".env", ".credentials.yaml"}
+SKIP_FILES = {".env", ".credentials.yaml", "secrets.env", ".git-credentials", ".netrc"}
+
+
+def visible_to_browser(rel: Path) -> bool:
+    """Whether a workspace path may be listed or served over HTTP.
+
+    The listing already hid these, but `/api/file` served anything inside the
+    workspace -- including `.ppcat/secrets.env`, which holds the provider API
+    key. One path, two rules, and the looser one won.
+    """
+    if any(part.startswith(".") or part in SKIP_DIRS for part in rel.parts):
+        return False
+    return rel.name not in SKIP_FILES
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -532,8 +544,9 @@ def make_handler(hub: Hub):
                 name, _, value = part.strip().partition("=")
                 if name == "ak_token" and value == token:
                     return True
-            parsed = urlparse(self.path)
-            return (parse_qs(parsed.query).get("t") or [""])[0] == token
+            # `?t=` is no longer accepted: query strings land in access logs,
+            # proxy logs and Referer headers. Use the fragment or the header.
+            return False
 
         def _deny(self) -> None:
             body = json.dumps(
@@ -549,11 +562,13 @@ def make_handler(hub: Hub):
             if "/api/" in (fmt % args):
                 print(f"[web] {fmt % args}")
 
-        def _json(self, status: int, payload: dict[str, Any]) -> None:
+        def _json(self, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -582,10 +597,18 @@ def make_handler(hub: Hub):
 
         # -- routes -----------------------------------------------------
 
+        # Paths that carry no data and must be fetchable before a token exists:
+        # the page shell (so the fragment flow can run) and plugin UI assets
+        # (a sandboxed iframe is an opaque origin, so it cannot send our cookie).
+        PUBLIC_PATHS = ("/", "/index.html")
+
+        def _is_public(self, path: str) -> bool:
+            return path in self.PUBLIC_PATHS or path.startswith("/plugin-ui/")
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             self._body = self._read_raw_body()
-            if not self._allowed():
+            if not self._allowed() and not self._is_public(parsed.path):
                 self._deny()
                 return
             if parsed.path == "/api/policy":
@@ -633,17 +656,27 @@ def make_handler(hub: Hub):
                 })
                 return
             if parsed.path in ("/", "/index.html"):
+                # The shell carries no data, so it is served without auth: the
+                # page must be able to load before it can present a token. Every
+                # /api/* path still requires one.
                 html = UI_PATH.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(html)))
-                if hub.token:
-                    # remember the token so the page's own fetches just work
-                    self.send_header(
-                        "Set-Cookie", f"ak_token={hub.token}; Path=/; HttpOnly; SameSite=Lax"
-                    )
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(html)
+                return
+            if parsed.path == "/api/auth":
+                # Exchange the token for a cookie. The page sends it in a header
+                # read from the URL fragment, so it never reaches a server access
+                # log, a proxy log, or a Referer header.
+                headers = {}
+                if hub.token:
+                    headers["Set-Cookie"] = (
+                        f"ak_token={hub.token}; Path=/; HttpOnly; SameSite=Lax"
+                    )
+                self._json(200, {"ok": True, "model": hub.model_label}, headers)
                 return
             if parsed.path == "/api/replay":
                 session_id = (parse_qs(parsed.query).get("id") or [""])[0]
@@ -936,7 +969,7 @@ def make_handler(hub: Hub):
             root = self._ws(int((parse_qs(self.path.split("?")[1] if "?" in self.path else "").get("ws") or ["0"])[0]))
             for path in sorted(root.rglob("*")):
                 rel = path.relative_to(root)
-                if any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts):
+                if not visible_to_browser(rel):
                     continue
                 if path.is_dir():
                     continue
@@ -967,6 +1000,12 @@ def make_handler(hub: Hub):
                 target = _inside(self._ws(int((parse_qs(urlparse(self.path).query).get("ws") or ["0"])[0])), rel)
             except PermissionError:
                 self._json(403, {"error": "path escapes the workspace"})
+                return
+            root = self._ws(int((parse_qs(urlparse(self.path).query).get("ws") or ["0"])[0]))
+            if not visible_to_browser(target.relative_to(root)):
+                # Deliberately 404, not 403: telling a prober that a path exists
+                # but is protected is itself a leak.
+                self._json(404, {"error": "no such file"})
                 return
             if not target.is_file():
                 self._json(404, {"error": "no such file"})
@@ -1141,6 +1180,9 @@ def serve(
         print(f"[ppcat web]   [{i}] {ws}  sessions -> {data_dir(ws) / 'sessions'}")
     print(f"[ppcat web] model -> {model_label}")
     if token:
-        suffix = f"?t={token}"
-        print(f"[ppcat web] 打开: http://{host}:{port}/{suffix}")
+        # Fragment, not query: browsers never send `#...` to the server, so the
+        # token stays out of access logs and Referer headers. The page exchanges
+        # it for an HttpOnly cookie on load.
+        shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        print(f"[ppcat web] 打开: http://{shown}:{port}/#t={token}")
     return server

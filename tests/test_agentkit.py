@@ -1225,9 +1225,88 @@ class TestWebShell(unittest.TestCase):
         import urllib.error
         from urllib.request import urlopen
 
+        # `/` is the static shell and is public on purpose (the fragment token
+        # flow needs it). The data endpoint is what must stay closed.
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urlopen(f"http://127.0.0.1:{port}/", timeout=5)
+            urlopen(f"http://127.0.0.1:{port}/api/workspaces", timeout=5)
         self.assertEqual(ctx.exception.code, 401)
+
+    def test_dotfiles_and_secrets_are_not_served(self) -> None:
+        """`/api/file` used to serve anything inside the workspace, including
+        `.ppcat/secrets.env` -- which holds the provider API key. The listing
+        already hid those paths; the file endpoint did not."""
+        import os
+        import threading
+
+        from ppcat.web import serve
+
+        workspace = _tmpdir()
+        (workspace / ".ppcat").mkdir()
+        (workspace / ".ppcat" / "secrets.env").write_text("KEY=sk-secret", encoding="utf-8")
+        (workspace / ".env").write_text("KEY=sk-secret", encoding="utf-8")
+        (workspace / "notes").mkdir()
+        (workspace / "notes" / "ok.txt").write_text("fine", encoding="utf-8")
+
+        server = serve(workspace=workspace, host="127.0.0.1", port=0)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        self.addCleanup(conn.close)
+        for path in (".ppcat/secrets.env", ".env"):
+            conn.request("GET", f"/api/file?path={path}")
+            res = conn.getresponse()
+            body = res.read()
+            self.assertEqual(res.status, 404, path)
+            self.assertNotIn(b"sk-secret", body, path)
+        conn.request("GET", "/api/file?path=notes/ok.txt")
+        res = conn.getresponse()
+        self.assertEqual(res.status, 200)
+        self.assertEqual(res.read(), b"fine")
+
+    def test_token_is_never_accepted_from_the_query_string(self) -> None:
+        """`?t=` lands in access logs, proxy logs and Referer headers.
+
+        The token now travels in the URL fragment and is exchanged for a cookie
+        via a header, so it never reaches the server as part of a URL.
+        """
+        import http.client
+        import threading
+
+        from ppcat.web import serve
+
+        workspace = _tmpdir()
+        server = serve(workspace=workspace, host="127.0.0.1", port=0, token="s3cret")
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        self.addCleanup(conn.close)
+
+        def get(path, headers=None):
+            conn.request("GET", path, headers=headers or {})
+            res = conn.getresponse()
+            res.read()                    # drain, or the keep-alive socket jams
+            return res
+
+        # the shell must load so the fragment flow can run
+        self.assertEqual(get("/").status, 200)
+        # data endpoints stay closed without a token
+        self.assertEqual(get("/api/workspaces").status, 401)
+        # a query token is not a credential any more
+        self.assertEqual(get("/api/workspaces?t=s3cret").status, 401)
+
+        # the header works, and the exchange sets a cookie
+        res = get("/api/auth", {"X-Ppcat-Token": "s3cret"})
+        self.assertEqual(res.status, 200)
+        self.assertIn("ak_token=s3cret", (res.getheader("Set-Cookie") or ""))
+        self.assertIn("HttpOnly", (res.getheader("Set-Cookie") or ""))
 
     def test_upload_writes_into_the_workspace(self) -> None:
         import http.client
