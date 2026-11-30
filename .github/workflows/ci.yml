@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    name: 内核测试 (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: 跑测试
+        run: python3 -m unittest discover -s tests
+
+  protocol:
+    name: agentlog 一致性（参考实现）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 参考实现
+        working-directory: protocol
+        run: python3 conformance.py
+
+  protocol-node:
+    name: agentlog 一致性（Node 实现）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 用同一套 fixture 验证
+        working-directory: protocol
+        run: python3 conformance.py --cmd "node implementations/node/replay.js"
+
+  protocol-integrity:
+    name: fixture 与 schema 一致
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - working-directory: protocol
+        run: |
+          python3 scripts/check_schema.py
+          python3 scripts/freeze_fixtures.py --check
