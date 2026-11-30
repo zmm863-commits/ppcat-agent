@@ -143,6 +143,15 @@ class SessionLog:
             if self._lock_fh is not None:
                 self._lock_fh.close()
                 self._lock_fh = None
+                # Remove the sidecar so sessions do not accumulate empty
+                # `*.jsonl.lock` files. Racy by nature -- another process may
+                # have opened it a microsecond ago -- and that is fine: an
+                # unlink of a file someone else holds only means their lock
+                # file disappears, not their lock.
+                try:
+                    self._lock_path.unlink()
+                except OSError:
+                    pass
             self._fh.close()
 
     def __enter__(self) -> "SessionLog":

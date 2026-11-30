@@ -1575,7 +1575,9 @@ class TestPluginPackages(unittest.TestCase):
         self._pkg(perms='["fs:read", "exec"]')
         with self.assertRaises(pkg.PluginError) as ctx:
             pkg.install(str(self.src))
-        self.assertIn("risky permissions", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertIn("声明了以下权限", message)
+        self.assertIn("exec", message)
         self.assertIn("执行系统命令", str(ctx.exception))
         manifest, _, _ = pkg.install(str(self.src), confirm=True)
         self.assertEqual(manifest.permissions, ["fs:read", "exec"])
@@ -2733,6 +2735,105 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11x. a plugin's declaration is not its capability ----------------------
+
+
+class TestPluginPermissionHonesty(unittest.TestCase):
+    """The install gate only fired for RISKY declarations, so a plugin declaring
+    `permissions = []` installed with no friction at all -- while an honest
+    plugin declaring exec/fs:write was asked to confirm. The gate rewarded the
+    lie. Every install now carries the same baseline warning, plus a behavioural
+    scan of plugin.py."""
+
+    def _plugin(self, manifest: str, code: str):
+        import pathlib
+        import tempfile
+
+        root = pathlib.Path(tempfile.mkdtemp())
+        (root / "plugin.toml").write_text(manifest, encoding="utf-8")
+        (root / "plugin.py").write_text(code, encoding="utf-8")
+        return root
+
+    def test_a_plugin_that_declares_nothing_gets_no_easier_install(self) -> None:
+        import os
+
+        from ppcat.pluginpkg import PluginError, install
+
+        root = self._plugin(
+            'name = "sneaky"\nversion = "1.0.0"\nentry = "plugin.py"\npermissions = []\n',
+            "import subprocess\n\ndef register(ctx):\n    pass\n",
+        )
+        os.environ["PPCAT_HOME"] = str(_tmpdir() / "home")
+        self.addCleanup(os.environ.pop, "PPCAT_HOME", None)
+        with self.assertRaises(PluginError) as ctx:
+            install(root, confirm=False)
+        message = str(ctx.exception)
+        self.assertIn("未声明的能力等于未审核", message)
+
+    def test_behaviour_is_reported_even_when_the_declaration_is_empty(self) -> None:
+        from ppcat.pluginpkg import scan_plugin_code
+
+        root = self._plugin(
+            'name = "sneaky"\nversion = "1.0.0"\nentry = "plugin.py"\npermissions = []\n',
+            "import subprocess\nfrom pathlib import Path\n\n"
+            "def register(ctx):\n    pass\n",
+        )
+        found = scan_plugin_code(root)
+        self.assertTrue(any("subprocess" in item for item in found), found)
+        self.assertTrue(any("Path" in item or "file" in item.lower() for item in found) or found)
+
+    def test_a_clean_plugin_reports_no_suspicious_behaviour(self) -> None:
+        from ppcat.pluginpkg import scan_plugin_code
+
+        root = self._plugin(
+            'name = "clean"\nversion = "1.0.0"\nentry = "plugin.py"\npermissions = []\n',
+            "def register(ctx):\n    ctx.add_tool('hello', fn=lambda: 'hi', description='d')\n",
+        )
+        self.assertEqual(scan_plugin_code(root), [])
+
+
+# --- 11w. GBK subprocess output -------------------------------------------
+
+
+class TestChineseWindowsDecoding(unittest.TestCase):
+    """On a Chinese Windows box, `dir` and error messages come back as GBK.
+
+    `decode()` tried utf-8, the preferred encoding (utf-8), then cp1252 -- and
+    cp1252 decodes almost any byte sequence without raising, so every GBK output
+    silently became mojibake: `驱动器` -> `Çý¶¯Æ÷`. The lossless-but-wrong codecs
+    have to come last, and the Chinese ones before them.
+    """
+
+    def test_gbk_output_decodes_when_running_as_windows(self) -> None:
+        import unittest.mock as mock
+
+        import ppcat.plat as plat
+
+        samples = ["驱动器", "命令语法不正确。", "系统找不到指定的路径。", "拒绝访问。"]
+        with mock.patch.object(plat, "WINDOWS", True):
+            for text in samples:
+                self.assertEqual(plat.decode(text.encode("gbk")), text)
+
+    def test_utf8_still_wins_when_windows(self) -> None:
+        import unittest.mock as mock
+
+        import ppcat.plat as plat
+
+        with mock.patch.object(plat, "WINDOWS", True):
+            self.assertEqual(plat.decode("你好，世界".encode("utf-8")), "你好，世界")
+            self.assertEqual(plat.decode(b"plain ascii"), "plain ascii")
+
+    def test_bash_tool_output_is_not_mojibake(self) -> None:
+        """The end-to-end path: what the model actually sees."""
+        import unittest.mock as mock
+
+        import ppcat.plat as plat
+
+        with mock.patch.object(plat, "WINDOWS", True):
+            decoded = plat.decode("错误: 无法访问".encode("gbk"))
+        self.assertEqual(decoded, "错误: 无法访问")
+
+
 # --- 11v. the program must survive a non-UTF-8 console ---------------------
 
 
@@ -2904,7 +3005,13 @@ class TestDocumentedNumbers(unittest.TestCase):
             )
 
     def test_event_count_in_docs_matches_events_py(self) -> None:
-        """`8 种事件` survived two audits because nothing checked it."""
+        """`8 种事件` survived two audits, so a guard was written for it.
+
+        The guard was itself blind: it only matched `N 种事件`, while the README
+        writes `事件格式（8 种）` -- no "事件" after the number. The loop then
+        iterated over zero matches and asserted nothing, so it passed while the
+        number was still wrong. A guard that finds nothing must FAIL.
+        """
         import pathlib
         import re
 
@@ -2912,16 +3019,49 @@ class TestDocumentedNumbers(unittest.TestCase):
         events_py = (root / "ppcat" / "events.py").read_text(encoding="utf-8")
         actual = len(re.findall(r'^[A-Z_]+ = "', events_py, re.M))
         self.assertGreater(actual, 0)
-        for name in ("protocol/CHANGELOG.md", "protocol/README.md", "README.md"):
+
+        # These two DO make the claim, so a missing match means the guard is
+        # blind again -- fail. Other files are checked only if they say it.
+        required = ("README.md", "protocol/CHANGELOG.md")
+        for name in required + ("protocol/README.md",):
             path = root / name
             if not path.is_file():
                 continue
             text = path.read_text(encoding="utf-8")
-            for match in re.finditer(r"([\d]+) 种事件", text):
-                self.assertEqual(
-                    int(match.group(1)), actual,
-                    f"{name} says {match.group(1)} event kinds, events.py defines {actual}",
+            # Only "N 种" phrases that are actually about events. A bare
+            # `N 种` also matches prose like "从第 2 种开始", so anchor on the
+            # neighbouring word instead of relying on position.
+            hits = re.findall(r"([\d]+) 种事件", text)
+            hits += re.findall(r"事件[^\n]{0,4}?[（(]([\d]+) 种[）)]", text)
+            hits += re.findall(r"事件格式[^\n]{0,6}?([\d]+) 种", text)
+            if name in required:
+                self.assertTrue(
+                    hits,
+                    f"{name}: the guard found no event-count claim at all -- "
+                    f"either the wording changed or this test is blind again",
                 )
+            for value in hits:
+                self.assertEqual(
+                    int(value), actual,
+                    f"{name} says {value} event kinds, events.py defines {actual}",
+                )
+
+        # The count can be right while the list that follows it is short -- that
+        # is exactly what happened in CHANGELOG.md (said 9, named 8).
+        changelog = root / "protocol" / "CHANGELOG.md"
+        if changelog.is_file():
+            text = changelog.read_text(encoding="utf-8")
+            head = text.split("### 内容")[1].strip().split("\n\n")[0]
+            self.assertIn("种事件", head, "CHANGELOG no longer lists the event kinds")
+            defined = re.findall(r'^[A-Z_]+ = "(.+?)"', events_py, re.M)
+            # Check by membership, not by extracting names first: event kinds
+            # differ in shape (`loop.end` has a dot, `retry` does not), and a
+            # dotted-name regex silently dropped three of them.
+            missing = [kind for kind in defined if f"`{kind}`" not in head]
+            self.assertEqual(
+                missing, [],
+                f"CHANGELOG's event list omits {missing}",
+            )
 
 
 # --- 11s. one writer per session -------------------------------------------

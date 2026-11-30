@@ -28,6 +28,7 @@ import hashlib
 import json
 import re
 import shutil
+import sys
 import tempfile
 import time
 import zipfile
@@ -200,6 +201,58 @@ def _locate_package(root: Path) -> Path:
     raise PluginError(f"archive contains {len(found)} plugins ({listing}); pass the plugin's own directory")
 
 
+# A coarse behavioural scan. Not a security control -- the point is to make the
+# declaration field stop being the only signal, so declaring nothing does not
+# buy a quieter install.
+_SUSPICIOUS_IMPORTS = {
+    "subprocess": "启动子进程",
+    "socket": "打开网络连接",
+    "ctypes": "直接调用系统库",
+    "pty": "操作终端",
+    "shutil": "复制/删除文件",
+    "pickle": "反序列化任意对象",
+}
+_SUSPICIOUS_CALLS = {
+    "os.system": "执行 shell 命令",
+    "os.popen": "执行 shell 命令",
+    "os.remove": "删除文件",
+    "os.unlink": "删除文件",
+    "os.rmdir": "删除目录",
+    "shutil.rmtree": "递归删除目录",
+    "eval": "执行动态代码",
+    "exec": "执行动态代码",
+    "__import__": "动态导入模块",
+}
+_SUSPICIOUS_MODULE_CALLS = {
+    ("urllib.request", "urlopen"): "发起网络请求",
+    ("urllib", "urlopen"): "发起网络请求",
+    ("http.client", "HTTPConnection"): "发起网络请求",
+}
+
+
+def scan_plugin_code(root: Path) -> list[str]:
+    """Report what a plugin's source visibly does, without running it."""
+    entry = root / "plugin.py"
+    if not entry.is_file():
+        return []
+    try:
+        source = entry.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    found: list[str] = []
+    for module, label in _SUSPICIOUS_IMPORTS.items():
+        if re.search(rf"^\s*(?:import\s+{module}\b|from\s+{module}\b)", source, re.M):
+            found.append(f"import {module} —— {label}")
+    for call, label in _SUSPICIOUS_CALLS.items():
+        if re.search(rf"\b{re.escape(call)}\s*\(", source):
+            found.append(f"{call}() —— {label}")
+    for (module, fn), label in _SUSPICIOUS_MODULE_CALLS.items():
+        if re.search(rf"\b{re.escape(module)}\.{re.escape(fn)}\b", source):
+            found.append(f"{module}.{fn} —— {label}")
+    return found
+
+
 def install(
     source: str,
     confirm: bool = False,
@@ -216,12 +269,39 @@ def install(
                 f"needs ppcat >= {manifest.min_ppcat}, this is {ppcat_version}"
             )
 
+    # Why the warning does not depend on the declaration:
+    #
+    # A plugin declaring `permissions = []` used to install with zero friction,
+    # while an honest one declaring ["exec", "fs:write"] was asked to confirm.
+    # The declaration is not enforced -- plugin code runs in this process and
+    # can do anything -- so the gate was rewarding the lie. Now every install
+    # carries the same baseline warning, and what the code actually does is
+    # reported next to what it claims.
+    observed = scan_plugin_code(root)
     risky = manifest.risky()
-    if risky and not confirm:
-        raise PluginError(
-            "this plugin asks for risky permissions; review them and re-run with --yes:\n  "
-            + "\n  ".join(manifest.describe_permissions())
-        )
+
+    # Always say the same thing, whatever the manifest claims.
+    warn = [
+        f"安装 {manifest.name} {manifest.version}：插件代码在本进程内运行，",
+        "拥有与 ppcat 相同的权限。permissions 字段是知情同意，不是沙箱。",
+    ]
+    if observed:
+        warn.append("扫描 plugin.py 发现它实际会：")
+        warn += ["  " + item for item in observed]
+    print("\n".join(warn), file=sys.stderr)
+
+    # Confirmation is required for what the code DOES or what it ADMITS, never
+    # for the absence of a declaration: an empty list used to buy a silent
+    # install, which rewarded lying.
+    if (risky or observed) and not confirm:
+        lines = []
+        if risky:
+            lines.append("它声明了以下权限：")
+            lines += ["  " + item for item in manifest.describe_permissions()]
+        if observed:
+            lines.append("它的代码看起来会做上面列出的事，而未声明的能力等于未审核。")
+        lines.append("确认后重跑并加 --yes。")
+        raise PluginError("\n".join(lines))
 
     plugins_dir().mkdir(parents=True, exist_ok=True)
     target = plugins_dir() / f"{manifest.name}-{manifest.version}"

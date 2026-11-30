@@ -3,7 +3,7 @@ name = "wordcount"
 version = "0.1.0"
 description = "统计文件的字符数、词数和汉字数，用来把「篇幅」变成具体数字。"
 author = "泡泡猫"
-homepage = "https://github.com/<you>/ppcat-plugins"
+homepage = "https://github.com/zmm863-commits/ppcat-agent/tree/main/examples/plugins/wordcount"
 entry = "plugin.py"
 min_ppcat = "0.2.0"
 

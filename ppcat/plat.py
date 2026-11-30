@@ -103,15 +103,51 @@ def run_shell(command: str, cwd: Path, timeout: float = 60.0) -> str:
     return f"exit={proc.returncode}\n{body.strip() or '(no output)'}"
 
 
+def _console_codepage_encoding() -> str:
+    """The encoding the Windows console is actually using (936 -> gbk)."""
+    if not WINDOWS:
+        return ""
+    try:
+        import ctypes
+
+        codepage = ctypes.windll.kernel32.GetConsoleOutputCP()  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - no console, no ctypes, or not Windows
+        return ""
+    if not codepage:
+        return ""
+    for candidate in (f"cp{codepage}", f"cp{codepage}".replace("cp65001", "utf-8")):
+        try:
+            "".encode(candidate)
+            return candidate
+        except LookupError:
+            continue
+    return ""
+
+
 def decode(raw: bytes | str | None) -> str:
-    """Decode subprocess output without guessing wrong on Chinese Windows."""
+    """Decode subprocess output without guessing wrong on Chinese Windows.
+
+    Order matters more than the list itself. `cp1252` (like `latin-1`) can decode
+    ALMOST ANY byte sequence without raising, so if it comes before the Chinese
+    codecs every GBK output silently turns to mojibake -- `驱动器` became
+    `Çý¶¯Æ÷`. The lossless-but-wrong codecs must come last.
+    """
     if raw is None:
         return ""
     if isinstance(raw, str):
         return raw
-    for encoding in ("utf-8", "utf-8-sig", _preferred_encoding(), "cp1252"):
-        if not encoding:
+
+    candidates = ["utf-8", "utf-8-sig", _console_codepage_encoding(), _preferred_encoding()]
+    if WINDOWS:
+        # Chinese, Traditional Chinese, Japanese, Korean consoles.
+        candidates += ["gbk", "cp936", "big5", "cp950", "cp932", "cp949"]
+    candidates += ["cp1252"]   # never fails; last resort only
+
+    seen: set[str] = set()
+    for encoding in candidates:
+        if not encoding or encoding in seen:
             continue
+        seen.add(encoding)
         try:
             return raw.decode(encoding)
         except (UnicodeDecodeError, LookupError):
