@@ -1,0 +1,32 @@
+{
+  "protocol": "agentlog/1",
+  "system": "sys",
+  "messages": [
+    {
+      "role": "system",
+      "content": "sys"
+    },
+    {
+      "role": "user",
+      "content": "[summary] 用户说了 one"
+    },
+    {
+      "role": "user",
+      "content": "two"
+    },
+    {
+      "role": "assistant",
+      "content": "second answer"
+    }
+  ],
+  "pending": [],
+  "terminal": null,
+  "compactions": [
+    {
+      "seq": 4,
+      "covered_prefix": 2,
+      "has_summary": true
+    }
+  ],
+  "events": 6
+}

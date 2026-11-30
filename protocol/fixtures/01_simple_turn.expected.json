@@ -1,0 +1,26 @@
+{
+  "protocol": "agentlog/1",
+  "system": "you are a helper",
+  "messages": [
+    {
+      "role": "system",
+      "content": "you are a helper"
+    },
+    {
+      "role": "user",
+      "content": "hi"
+    },
+    {
+      "role": "assistant",
+      "content": "hello"
+    }
+  ],
+  "pending": [],
+  "terminal": {
+    "reason": "stop",
+    "steps": 1,
+    "seq": 4
+  },
+  "compactions": [],
+  "events": 4
+}

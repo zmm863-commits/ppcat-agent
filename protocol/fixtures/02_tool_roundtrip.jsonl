@@ -1,0 +1,6 @@
+{"seq":1,"ts":"2026-01-01T00:00:00+0000","kind":"session.start","data":{"system":"sys","model":"test"}}
+{"seq":2,"ts":"2026-01-01T00:00:01+0000","kind":"user.message","data":{"text":"list files"}}
+{"seq":3,"ts":"2026-01-01T00:00:02+0000","kind":"assistant.message","data":{"text":"","tool_calls":[{"id":"c1","name":"list_dir","arguments":{"path":"."}}]}}
+{"seq":4,"ts":"2026-01-01T00:00:03+0000","kind":"tool.result","data":{"call_id":"c1","name":"list_dir","content":"a.txt","is_error":false,"truncated":false,"duration_ms":3}}
+{"seq":5,"ts":"2026-01-01T00:00:04+0000","kind":"assistant.message","data":{"text":"只有一个文件 a.txt"}}
+{"seq":6,"ts":"2026-01-01T00:00:05+0000","kind":"loop.end","data":{"reason":"stop","steps":2}}

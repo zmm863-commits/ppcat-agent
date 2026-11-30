@@ -1,0 +1,3 @@
+{"seq":1,"ts":"2026-01-01T00:00:00+0000","kind":"session.start","data":{"system":"sys","model":"test"}}
+{"seq":2,"ts":"2026-01-01T00:00:01+0000","kind":"user.message","data":{"text":"write it"}}
+{"seq":3,"ts":"2026-01-01T00:00:02+0000","kind":"assistant.message","data":{"text":"","tool_calls":[{"id":"c1","name":"write_file","arguments":{"path":"a.txt","content":"x"}}]}}

@@ -1,0 +1,8 @@
+agentlog protocol
+Copyright (c) 2026 泡泡猫
+
+The agentlog specification, its conformance suite and reference fixtures.
+Named independently of any product: implementations in any language are welcome
+and do not require permission.
+
+Licensed under the Apache License, Version 2.0. See LICENSE.

@@ -1,9 +1,9 @@
 # ppcat agent
 
-[![protocol: agentlog v1](https://img.shields.io/badge/protocol-agentlog%20v1-blue)](https://github.com/zmm863-commits/agentlog)
+[![protocol: agentlog v1](https://img.shields.io/badge/protocol-agentlog%20v1-blue)](protocol/README.md)
 
-**内核仓库**：[zmm863-commits/ppcat-agent](https://github.com/zmm863-commits/ppcat-agent)
-**协议仓库**：[zmm863-commits/agentlog](https://github.com/zmm863-commits/agentlog)（Apache-2.0，与产品解耦）
+仓库：[zmm863-commits/ppcat-agent](https://github.com/zmm863-commits/ppcat-agent)
+协议：[protocol/](protocol/README.md) —— **agentlog v1**，Apache-2.0，与产品解耦
 
 > 原名 agentkit，2026-11 改名。**旧名字继续兼容**：`agentkit.toml` 仍会被读取，
 > `AGENTKIT_HOME` 仍会被识别，已有的 `.agentkit/sessions` 继续使用（不会迁移、不会分叉）。

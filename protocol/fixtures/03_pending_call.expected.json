@@ -1,0 +1,27 @@
+{
+  "protocol": "agentlog/1",
+  "system": "sys",
+  "messages": [
+    {
+      "role": "system",
+      "content": "sys"
+    },
+    {
+      "role": "user",
+      "content": "write it"
+    }
+  ],
+  "pending": [
+    {
+      "id": "c1",
+      "name": "write_file",
+      "arguments": {
+        "path": "a.txt",
+        "content": "x"
+      }
+    }
+  ],
+  "terminal": null,
+  "compactions": [],
+  "events": 3
+}

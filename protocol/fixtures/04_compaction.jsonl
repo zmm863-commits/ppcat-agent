@@ -1,0 +1,6 @@
+{"seq":1,"ts":"2026-01-01T00:00:00+0000","kind":"session.start","data":{"system":"sys","model":"test"}}
+{"seq":2,"ts":"2026-01-01T00:00:01+0000","kind":"user.message","data":{"text":"one"}}
+{"seq":3,"ts":"2026-01-01T00:00:02+0000","kind":"assistant.message","data":{"text":"first answer"}}
+{"seq":4,"ts":"2026-01-01T00:00:03+0000","kind":"compaction","data":{"covered_prefix":2,"summary_message":{"role":"user","content":"[summary] 用户说了 one"},"level":"S"}}
+{"seq":5,"ts":"2026-01-01T00:00:04+0000","kind":"user.message","data":{"text":"two"}}
+{"seq":6,"ts":"2026-01-01T00:00:05+0000","kind":"assistant.message","data":{"text":"second answer"}}

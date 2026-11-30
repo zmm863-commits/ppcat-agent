@@ -1,0 +1,24 @@
+{
+  "protocol": "agentlog/1",
+  "system": "sys",
+  "messages": [
+    {
+      "role": "system",
+      "content": "sys"
+    },
+    {
+      "role": "user",
+      "content": "do two things"
+    }
+  ],
+  "pending": [
+    {
+      "id": "c2",
+      "name": "list_dir",
+      "arguments": {}
+    }
+  ],
+  "terminal": null,
+  "compactions": [],
+  "events": 4
+}

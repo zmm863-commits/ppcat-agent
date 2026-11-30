@@ -1,0 +1,4 @@
+{"seq":1,"ts":"2026-01-01T00:00:00+0000","kind":"session.start","data":{"system":"sys","model":"test"}}
+{"seq":2,"ts":"2026-01-01T00:00:01+0000","kind":"user.message","data":{"text":"do two things"}}
+{"seq":3,"ts":"2026-01-01T00:00:02+0000","kind":"assistant.message","data":{"text":"working","tool_calls":[{"id":"c1","name":"list_dir","arguments":{}},{"id":"c2","name":"list_dir","arguments":{}}]}}
+{"seq":4,"ts":"2026-01-01T00:00:03+0000","kind":"tool.result","data":{"call_id":"c1","name":"list_dir","content":"a","is_error":false}}
