@@ -36,6 +36,15 @@ DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r"\b(shutdown|reboot|halt|poweroff)\b", "关机/重启"),
     (r"\bcurl\b[^\n]*\|\s*(ba)?sh\b", "把网上下载的脚本直接执行"),
     (r"\bgit\s+push\s+[^\n]*--force\b", "强推覆盖远端"),
+    # Destructive to WORK IN PROGRESS, not to the machine. An agent that has
+    # just written code can silently throw it away with one of these -- which is
+    # exactly what happened once during development.
+    (r"\bgit\s+checkout\s+--", "git checkout -- 丢弃工作区改动"),
+    (r"\bgit\s+checkout\s+(\.|\*)(\s|$)", "git checkout . 丢弃工作区改动"),
+    (r"\bgit\s+reset\s+[^\n]*--hard", "git reset --hard 丢弃提交"),
+    (r"\bgit\s+clean\s+-[a-zA-Z]*[fd]", "git clean 删除未跟踪文件"),
+    (r"\bgit\s+restore\b(?!\s+--staged)", "git restore 丢弃工作区改动"),
+    (r"\bgit\s+stash\s+(drop|clear)\b", "git stash drop/clear 删除暂存"),
 ]
 
 

@@ -2552,6 +2552,107 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11n. change audit ----------------------------------------------------
+
+
+class TestChangeAudit(unittest.TestCase):
+    def _repo(self):
+        import subprocess
+
+        root = _tmpdir()
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / "a.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, env={**__import__("os").environ, **env})
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "init"], check=True, env={**__import__("os").environ, **env})
+        return root
+
+    def test_clean_tree_reports_no_changes(self) -> None:
+        from ppcat.audit import audit_changes
+
+        audit = audit_changes(self._repo())
+        self.assertTrue(audit.is_repo)
+        self.assertEqual(audit.touched, 0)
+        self.assertIn("没有任何文件变更", audit.summary())
+
+    def test_modified_file_is_counted(self) -> None:
+        from ppcat.audit import audit_changes
+
+        root = self._repo()
+        (root / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+        audit = audit_changes(root)
+        self.assertEqual(audit.touched, 1)
+        self.assertEqual(audit.insertions, 1)
+        self.assertIn("a.txt", audit.changed[0])
+
+    def test_reverted_work_looks_clean(self) -> None:
+        """The exact failure: write, then `git checkout -- .`, then look green."""
+        import subprocess
+
+        from ppcat.audit import audit_changes
+
+        root = self._repo()
+        (root / "a.txt").write_text("changed\n", encoding="utf-8")
+        self.assertEqual(audit_changes(root).touched, 1)
+        subprocess.run(["git", "-C", str(root), "checkout", "--", "a.txt"], check=True)
+        audit = audit_changes(root)
+        self.assertEqual(audit.touched, 0, "a reverted tree must look empty")
+        self.assertIn("没有任何文件变更", audit.summary())
+
+    def test_the_agents_own_session_logs_are_ignored(self) -> None:
+        """Otherwise the audit always reports a change nobody made."""
+        from ppcat.audit import audit_changes
+
+        root = self._repo()
+        (root / ".ppcat" / "sessions").mkdir(parents=True)
+        (root / ".ppcat" / "sessions" / "s.jsonl").write_text("{}\n", encoding="utf-8")
+        (root / "__pycache__").mkdir()
+        (root / "__pycache__" / "x.pyc").write_bytes(b"x")
+        audit = audit_changes(root)
+        self.assertEqual(audit.touched, 0, audit.changed)
+
+    def test_non_repo_is_not_an_error(self) -> None:
+        from ppcat.audit import audit_changes
+
+        audit = audit_changes(_tmpdir())
+        self.assertFalse(audit.is_repo)
+        self.assertTrue(audit.summary())
+
+
+class TestDestructiveGitIsBlocked(unittest.TestCase):
+    def test_git_commands_that_discard_work_are_blocked(self) -> None:
+        from ppcat.hooks import Policy, ToolCall
+
+        policy = Policy(dangerous=True)
+        for command in [
+            "git checkout -- ppcat/modelsettings.py",
+            "git checkout -- .",
+            "git reset --hard HEAD",
+            "git clean -fd",
+            "git restore ppcat/web.py",
+            "git stash drop",
+        ]:
+            verdict = policy.check(ToolCall(id="1", name="bash", arguments={"command": command}))
+            self.assertFalse(verdict.allowed, command)
+            self.assertIn("危险模式", verdict.reason)
+
+    def test_harmless_git_commands_still_run(self) -> None:
+        from ppcat.hooks import Policy, ToolCall
+
+        policy = Policy(dangerous=True)
+        for command in [
+            "git status",
+            "git diff --stat",
+            "git log --oneline -3",
+            "git checkout main",
+            "git restore --staged x.py",
+            "git stash list",
+        ]:
+            verdict = policy.check(ToolCall(id="1", name="bash", arguments={"command": command}))
+            self.assertTrue(verdict.allowed, f"{command} should not be blocked")
+
+
 # --- 12. the usage report -------------------------------------------------
 
 

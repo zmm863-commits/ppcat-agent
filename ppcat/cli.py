@@ -81,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
             help="ask before running this tool (terminal only; repeatable)",
         )
         p.add_argument(
+            "--require-changes",
+            action="store_true",
+            help="fail the run if the working tree is unchanged (guards against an agent undoing its own work)",
+        )
+        p.add_argument(
             "--block-dangerous",
             action="store_true",
             help="refuse shell commands that look destructive (rm -rf, mkfs, dd, ...)",
@@ -411,6 +416,36 @@ def _summarize(result, started: float) -> None:
     print(f"[log] {result.session_id}", file=sys.stderr)
 
 
+def _report_changes(args: argparse.Namespace, workspace: Path, result) -> bool:
+    """Print what this run changed; with --require-changes, fail when nothing did.
+
+    The completion gate proves the tests pass. This proves the work still exists
+    -- an agent can write a fix, run `git checkout -- .`, and leave a green tree.
+    Returns True when the run is acceptable.
+    """
+    from .audit import audit_changes
+
+    audit = audit_changes(workspace)
+    if not audit.is_repo:
+        print(f"[audit] {audit.note}", file=sys.stderr)
+        return True
+    print(f"[audit] {audit.summary()}", file=sys.stderr)
+    for name in audit.changed[:12]:
+        print(f"        {name}", file=sys.stderr)
+    if audit.touched > 12:
+        print(f"        …还有 {audit.touched - 12} 个", file=sys.stderr)
+
+    if getattr(args, "require_changes", False) and audit.touched == 0:
+        print(
+            "[audit] 本轮没有任何文件变更，但要求有变更。\n"
+            "        常见原因：agent 把改动撤销了（例如 git checkout -- .），"
+            "或它只是在讨论而没有动手。",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
     skills = _load_skills(args)
@@ -457,7 +492,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     finally:
         log.close()
     _summarize(result, started)
-    return 0
+    ok = _report_changes(args, workspace, result)
+    return 0 if ok else 3
 
 
 def cmd_resume(args: argparse.Namespace) -> int:

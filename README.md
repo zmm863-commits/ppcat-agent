@@ -81,6 +81,15 @@ ppcat run "..." --block-dangerous       # 拦 rm -rf / mkfs / dd / shutdown
 ppcat run "..." --confirm-tool edit     # 用之前问一声
 ```
 
+**给 agent 改代码时，建议再加两个开关**：
+
+```bash
+ppcat run "..." --block-dangerous --require-changes
+```
+
+前者拦 `git checkout -- .` / `git reset --hard` 这类**会把它自己的工作撤掉**的命令，
+后者在"本轮一个文件都没改"时直接判失败。详见 [docs/governance.md](docs/governance.md)。
+
 插件也可以注册拦截规则。**策略在前，插件在后**——插件只能比策略更严，不能更松。
 
 ### 7. 协议是独立的，别人可以用任何语言实现
