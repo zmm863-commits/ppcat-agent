@@ -287,7 +287,30 @@ def from_namespace(ns: Any) -> ModelSettings:
         max_steps=int(getattr(ns, "max_steps", 12) or 12),
         max_tokens=int(getattr(ns, "max_tokens", 8192) or 8192),
         retries=int(getattr(ns, "retries", 3) or 3),
+        isolate_sessions=bool(getattr(ns, "isolate_sessions", False)),
+        # Governance travels with the settings, not beside them. Before this,
+        # `ppcat web --deny-tool bash --block-dangerous` parsed the flags,
+        # reported them in --help, and then dropped them on the floor: the web
+        # policy is built from these settings, so the gates never turned on.
+        # Both spellings are read because the CLI uses the singular dest and a
+        # config file uses the plural one.
+        deny_tools=_merge(getattr(ns, "deny_tools", None), getattr(ns, "deny_tool", None)),
+        confirm_tools=_merge(
+            getattr(ns, "confirm_tools", None), getattr(ns, "confirm_tool", None)
+        ),
+        block_dangerous=bool(getattr(ns, "block_dangerous", False)),
     )
+
+
+def _merge(*values: Any) -> list[str]:
+    """Union of the singular/plural spellings, order preserved, no duplicates."""
+    out: list[str] = []
+    for value in values:
+        for item in value or []:
+            name = str(item).strip()
+            if name and name not in out:
+                out.append(name)
+    return out
 
 
 def looks_like_key(text: str) -> bool:

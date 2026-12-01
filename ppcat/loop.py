@@ -66,8 +66,19 @@ class CheckOutcome:
     timed_out: bool = False
 
 
-def run_check(spec: CheckSpec, cwd: Path) -> CheckOutcome:
-    """Run the check command. Never raises; a broken check is a failed check."""
+def run_check(spec: CheckSpec, cwd: Path, policy: Any = None) -> CheckOutcome:
+    """Run the check command. Never raises; a broken check is a failed check.
+
+    `policy` is optional and exists because `check` is a shell command that does
+    not pass through the tool registry. Without this the `--block-dangerous`
+    gate covers every tool EXCEPT the one command the harness runs by itself.
+    """
+    if policy is not None and getattr(policy, "active", False):
+        from .hooks import ToolCall
+
+        verdict = policy.check(ToolCall(id="check", name="check", arguments={"command": spec.command}))
+        if not verdict.allowed:
+            return CheckOutcome(False, 126, f"check 命令被策略拦下：{verdict.reason}")
     try:
         proc = subprocess.run(
             spec.command,
@@ -291,11 +302,14 @@ class Agent:
                 for e in self.log.events
                 if e.kind == ASSISTANT_MESSAGE
             )
+            # R17: the step count is reconstructable from the log, so a failed
+            # turn must not claim 0 steps -- `ppcat replay` read that literally.
+            steps_done = sum(1 for e in self.log.events if e.kind == ASSISTANT_MESSAGE)
             self.log.append(
                 LOOP_END,
                 {
                     "reason": "error",
-                    "steps": 0,
+                    "steps": steps_done,
                     "prompt_tokens": spent_in,
                     "completion_tokens": spent_out,
                     "error": f"{type(exc).__name__}: {exc}"[:400],
@@ -380,7 +394,9 @@ class Agent:
                         last_text, done.reason, step, prompt_tokens, completion_tokens,
                         tool_call_count,
                     )
-                outcome = run_check(self.check, self._workspace())
+                outcome = run_check(
+                    self.check, self._workspace(), getattr(self.tools, "policy", None)
+                )
                 self._check_count += 1
                 self.log.append(
                     CHECK,
@@ -439,7 +455,9 @@ class Agent:
         # tells the user nothing about whether the work product is any good --
         # and a run that burned its whole budget deserves a verdict, not a shrug.
         if self.check is not None:
-            outcome = run_check(self.check, self._workspace())
+            outcome = run_check(
+                self.check, self._workspace(), getattr(self.tools, "policy", None)
+            )
             self._check_count += 1
             self.log.append(
                 CHECK,
@@ -482,7 +500,10 @@ class Agent:
     def _workspace(self) -> Path:
         """Where the check command runs: the workspace root, not the log dir."""
         path = Path(self.log.path)
-        if path.parent.name == "sessions" and path.parent.parent.name == ".ppcat":
+        # `.agentkit` is the pre-rename data directory. Only `.ppcat` was
+        # recognised, so a session resumed from an old log ran its check in
+        # whatever directory the process happened to start in.
+        if path.parent.name == "sessions" and path.parent.parent.name in (".ppcat", ".agentkit"):
             return path.parent.parent.parent
         return Path.cwd()
 

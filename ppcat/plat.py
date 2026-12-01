@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import errno
 import os
+import signal
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -83,24 +85,126 @@ def shell_hint() -> str:
     return ""
 
 
-def run_shell(command: str, cwd: Path, timeout: float = 60.0) -> str:
-    """Execute a shell command and normalise the output for the model."""
+# How much of each stream is kept. The tool layer truncates to a few thousand
+# characters anyway; the point of the cap is that a command printing 10 GB must
+# not turn into 10 GB of Python bytes first. Section R11 of the 2026-12-01 review
+# measured 192 MiB of peak allocation for `cat big.log`; this is the fix.
+CAPTURE_BYTES = 64 * 1024
+
+
+def _drain(stream, sink: dict) -> None:
+    """Read to EOF, keeping only the head. Runs on its own thread per stream."""
+    kept = bytearray()
+    total = 0
     try:
-        proc = subprocess.run(
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            room = CAPTURE_BYTES - len(kept)
+            if room > 0:
+                kept += chunk[:room]
+    except (OSError, ValueError):
+        pass
+    sink["data"] = bytes(kept)
+    sink["total"] = total
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the process AND its children.
+
+    `proc.kill()` only signals the direct child; with `cmd /c start ...` or a
+    shell script running its own background jobs, the grandchildren kept the
+    pipe open and the timeout freed nothing.
+    """
+    if WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def run_shell(command: str, cwd: Path, timeout: float = 60.0) -> str:
+    """Execute a shell command and normalise the output for the model.
+
+    Streams instead of `capture_output=True`, so the memory cost is bounded by
+    CAPTURE_BYTES rather than by what the command decided to print.
+    """
+    options: dict = {}
+    if WINDOWS:
+        options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        options["start_new_session"] = True   # so the whole group can be killed
+    try:
+        proc = subprocess.Popen(
             shell_argv(command),
             cwd=str(cwd),
-            capture_output=True,
-            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            **options,
         )
-    except subprocess.TimeoutExpired:
-        return f"ERROR: command timed out after {int(timeout)}s"
     except (OSError, FileNotFoundError) as exc:
         return f"ERROR: could not start a shell: {exc}"
-    stdout = decode(proc.stdout)
-    stderr = decode(proc.stderr)
+
+    out: dict = {}
+    err: dict = {}
+    pumps = [
+        threading.Thread(target=_drain, args=(proc.stdout, out), daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, err), daemon=True),
+    ]
+    for pump in pumps:
+        pump.start()
+
+    timed_out = False
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        code = 124
+    for pump in pumps:
+        pump.join(timeout=5.0)
+
+    stdout = decode(out.get("data"))
+    stderr = decode(err.get("data"))
     body = stdout + (("\n[stderr]\n" + stderr) if stderr else "")
-    return f"exit={proc.returncode}\n{body.strip() or '(no output)'}"
+    notes = []
+    if out.get("total", 0) > CAPTURE_BYTES:
+        notes.append(
+            f"stdout truncated: kept {CAPTURE_BYTES // 1024} KiB of "
+            f"{out['total'] // 1024} KiB"
+        )
+    if err.get("total", 0) > CAPTURE_BYTES:
+        notes.append(
+            f"stderr truncated: kept {CAPTURE_BYTES // 1024} KiB of "
+            f"{err['total'] // 1024} KiB"
+        )
+    if notes:
+        body += "\n[" + "; ".join(notes) + "]"
+    if timed_out:
+        return (
+            f"ERROR: command timed out after {int(timeout)}s (process tree killed)\n"
+            f"{body.strip() or '(no output)'}"
+        )
+    return f"exit={code}\n{body.strip() or '(no output)'}"
 
 
 def _console_codepage_encoding() -> str:
@@ -122,6 +226,20 @@ def _console_codepage_encoding() -> str:
         except LookupError:
             continue
     return ""
+
+
+def _handles_cjk(encoding: str) -> bool:
+    """Whether this codec can represent Chinese at all.
+
+    A single-byte code page (cp437, cp1252, latin-1) cannot, and that is the
+    useful distinction: those accept ANY byte sequence without raising, so they
+    must never be tried before a multi-byte codec.
+    """
+    try:
+        "中".encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
 
 
 def decode(raw: bytes | str | None) -> str:
@@ -149,10 +267,16 @@ def decode(raw: bytes | str | None) -> str:
     # happily decoded GBK bytes into `Çý¶¯Æ÷` before gbk was ever tried.
     candidates: list[str] = ["utf-8", "utf-8-sig"]
     if WINDOWS:
+        # The machine's OWN multi-byte code page goes before the hard-coded GBK
+        # guess: GBK decodes cp932/cp950 bytes "successfully", so a Japanese or
+        # Traditional-Chinese console got mojibake that looked like a clean
+        # decode. On a zh-CN box that page IS cp936, so nothing changes there.
+        # Single-byte pages (cp437, cp1252) stay out of this slot: they accept
+        # any byte, which is the older bug one level down.
+        for candidate in (_console_codepage_encoding(), _preferred_encoding()):
+            if candidate and _handles_cjk(candidate):
+                candidates.append(candidate)
         candidates += ["gbk", "cp936", "big5", "cp950", "cp932", "cp949"]
-        console = _console_codepage_encoding()
-        if console:
-            candidates.append(console)
     candidates.append(_preferred_encoding())
     candidates.append("cp1252")   # never fails; last resort only
 

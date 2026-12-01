@@ -119,7 +119,23 @@ class Tool:
 # Today a plugin that tries is usually stopped by the duplicate check, but only
 # because the kernel happens to register first -- that is an accident of load
 # order, not a policy. This makes it a policy.
-RESERVED_CORE_NAMES = frozenset({"bash", "read_file", "write_file", "edit", "list_dir"})
+# Every tool the kernel registers itself reserves its name. The five built-ins
+# were listed and the four meta tools (load_tools, load_skill, make_plugin,
+# list_plugins) were not, so "kernel names are reserved" was only two thirds
+# true -- a plugin could shadow the loader that mounts it.
+RESERVED_CORE_NAMES = frozenset(
+    {
+        "bash",
+        "read_file",
+        "write_file",
+        "edit",
+        "list_dir",
+        "load_tools",
+        "load_skill",
+        "make_plugin",
+        "list_plugins",
+    }
+)
 
 
 class ToolRegistry:
@@ -247,13 +263,31 @@ class ToolRegistry:
             else:
                 runnable.append(i)
 
+        # Approval happens HERE, on the calling thread, before anything is
+        # submitted. It used to happen inside the worker, where the interactive
+        # `[y/N]` prompt raced the per-tool timeout: the caller recorded "timed
+        # out" while the worker was still waiting on input, and pressing y then
+        # ran the tool anyway. A reported failure that still executed is the
+        # worst of both answers.
+        approved: dict[int, dict[str, Any]] = {}
+        for i in list(runnable):
+            blocked, prepared = self._precheck(calls[i])
+            if blocked is not None:
+                results[i] = blocked
+                runnable.remove(i)
+            else:
+                approved[i] = prepared
+
         if runnable:
             # No `with` block: its __exit__ calls shutdown(wait=True), which
             # blocks until every worker returns -- making the per-tool timeout
             # meaningless for a tool that never returns.
             pool = ThreadPoolExecutor(max_workers=min(self.max_parallel, len(runnable)))
             try:
-                futures = {i: pool.submit(self._run_one, calls[i]) for i in runnable}
+                futures = {
+                    i: pool.submit(self._run_one, approved.get(i, calls[i]), True)
+                    for i in runnable
+                }
                 for i, future in futures.items():
                     call = calls[i]
                     tool = self._tools.get(str(call.get("name") or ""))
@@ -278,6 +312,41 @@ class ToolRegistry:
 
         return [r for r in results if r is not None]
 
+    def _precheck(self, call: dict[str, Any]) -> tuple["ToolResult | None", dict[str, Any]]:
+        """Policy + before-hooks for one call, on the caller's thread.
+
+        Returns (blocked_result, arguments_to_use). The approval prompt lives in
+        here; it must not run inside the worker that the per-tool timeout owns.
+        """
+        if not ((self.policy is not None and self.policy.active) or self.before_hooks):
+            return None, call
+        from .hooks import ToolCall
+
+        call_id = str(call.get("id") or "call_0")
+        name = str(call.get("name") or "")
+        arguments = call.get("arguments") or {}
+        verdict = self._judge(ToolCall(id=call_id, name=name, arguments=arguments))
+        if not verdict.allowed:
+            if self.on_block is not None:
+                try:
+                    self.on_block({"name": name, "arguments": arguments,
+                                   "reason": verdict.reason,
+                                   "needs_approval": verdict.needs_approval})
+                except Exception:  # noqa: BLE001 - a hook must not break the run
+                    pass
+            return (
+                ToolResult(
+                    call_id=call_id,
+                    name=name or "?",
+                    content=f"BLOCKED: {verdict.reason}",
+                    is_error=True,
+                ),
+                call,
+            )
+        if verdict.rewrite is not None:
+            return None, dict(call, arguments=verdict.rewrite)
+        return None, call
+
     def _judge(self, call) -> "Verdict":
         from .hooks import Verdict
 
@@ -288,8 +357,15 @@ class ToolRegistry:
         for hook in self.before_hooks:
             try:
                 outcome = hook(call)
-            except Exception:  # noqa: BLE001 - a broken hook must not block work
-                continue
+            except Exception as exc:  # noqa: BLE001
+                # Fail CLOSED. before-hooks are the documented seam for stopping
+                # a call, so a hook that raises must not become "allowed" --
+                # a broken safety hook that waves everything through is worse
+                # than no hook at all, because the user believes it is installed.
+                return Verdict.deny(
+                    f"before hook 抛异常（{type(exc).__name__}: {exc}），已按拒绝处理。"
+                    "请修好或移除这个 hook。"
+                )
             if outcome is None:
                 continue
             if isinstance(outcome, Verdict) and not outcome.allowed:
@@ -308,14 +384,14 @@ class ToolRegistry:
                 result = updated
         return result
 
-    def _run_one(self, call: dict[str, Any]) -> ToolResult:
+    def _run_one(self, call: dict[str, Any], judged: bool = False) -> ToolResult:
         import time
 
         started = time.monotonic()
         call_id = str(call.get("id") or "call_0")
         name = str(call.get("name") or "")
         arguments = call.get("arguments") or {}
-        if (self.policy is not None and self.policy.active) or self.before_hooks:
+        if not judged and ((self.policy is not None and self.policy.active) or self.before_hooks):
             from .hooks import ToolCall, Verdict
 
             verdict = self._judge(ToolCall(id=call_id, name=name, arguments=arguments))
@@ -532,15 +608,66 @@ def _bash(root: Path, command: str) -> str:
     return run_shell(command, root, timeout=60.0)
 
 
+# One line of a log or a minified bundle can be tens of megabytes. Reading it
+# is unavoidable, putting all of it in the transcript is not.
+MAX_LINE_CHARS = 2000
+
+
+def _bounded_lines(target: Path, max_chars: int = MAX_LINE_CHARS):
+    """Yield (text, truncated, byte_size) per line, reading bounded chunks.
+
+    `readline(size)` is the important part: it caps what one call pulls into
+    memory, so a single 64 MiB line costs a few KiB instead of 64 MiB. The rest
+    of an over-long line is still consumed -- the count of lines must stay
+    honest -- but it is thrown away instead of kept.
+    """
+    limit = max(1024, max_chars * 4)   # room for multi-byte characters
+    with target.open("rb") as handle:
+        while True:
+            chunk = handle.readline(limit)
+            if not chunk:
+                return
+            truncated = False
+            size = len(chunk)
+            if not chunk.endswith(b"\n") and len(chunk) >= limit:
+                truncated = True
+                while True:
+                    more = handle.readline(limit)
+                    if not more:
+                        break
+                    size += len(more)
+                    if more.endswith(b"\n"):
+                        break
+            yield chunk.decode("utf-8", errors="replace").rstrip("\r\n"), truncated, size
+
+
 def _read(root: Path, path: str, offset: int = 1, limit: int = 200) -> str:
+    """Read a window of lines by streaming.
+
+    `read_text().splitlines()` allocated the WHOLE file before slicing five
+    lines out of it: a 64 MiB file cost 192 MiB of peak memory, which on a
+    phone or a Pi is an OOM from one `cat big.log`.
+    """
     target = _resolve_inside(root, path)
     if not target.is_file():
-        return f"ERROR: not a file: {path}"
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Raising, not returning "ERROR: ...": a returned string came back as
+        # is_error=False, so the log and the report recorded a failure as a
+        # success. Exceptions are what the registry already maps to errors.
+        raise FileNotFoundError(f"not a file: {path}")
     start = max(0, int(offset) - 1)
-    window = lines[start : start + max(1, int(limit))]
+    want = max(1, int(limit))
+    window: list[str] = []
+    total = 0
+    for index, (line, truncated, size) in enumerate(_bounded_lines(target)):
+        total = index + 1
+        if index < start or len(window) >= want:
+            continue
+        if len(line) > MAX_LINE_CHARS:
+            line, truncated, size = line[:MAX_LINE_CHARS], True, size
+        if truncated:
+            line = f"{line}…[line is {size} bytes]"
+        window.append(line)
     numbered = "\n".join(f"{start + i + 1:>5} {line}" for i, line in enumerate(window))
-    total = len(lines)
     shown = start + len(window)
     return f"{numbered}\n\n[{shown}/{total} lines shown]" if numbered else "(empty file)"
 
@@ -585,7 +712,7 @@ def _edit(root: Path, path: str, old_string: str, new_string: str, replace_all: 
 def _list(root: Path, path: str = ".") -> str:
     target = _resolve_inside(root, path)
     if not target.is_dir():
-        return f"ERROR: not a directory: {path}"
+        raise NotADirectoryError(f"not a directory: {path}")
     entries = []
     for child in sorted(target.iterdir())[:200]:
         suffix = "/" if child.is_dir() else ""

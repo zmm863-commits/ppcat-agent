@@ -46,3 +46,5 @@ A 是什么、B 是什么，为什么选 A。
 | 编号 | 决定 |
 |---|---|
 | [0001](0001-agentlog-authored-by-ai.md) | 署名不写「AI 生成」 |
+| [0002](0002-before-hook-fails-closed.md) | before hook 抛异常按拒绝处理 |
+| [0003](0003-loopback-gets-a-token-too.md) | 回环地址也发访问令牌 |

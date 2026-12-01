@@ -275,6 +275,7 @@ class Compactor:
                             summary_text,
                             covered_prefix=removed,
                             fixed_tokens=fixed_overhead,
+                            rewrites=rewrites,
                         )
 
         # -- pass C: drop the oldest complete groups ------------------------
@@ -308,6 +309,7 @@ class Compactor:
             before, after, actions, dropped, summary_text,
             covered_prefix=covered_prefix + dropped,
             fixed_tokens=fixed_overhead,
+            rewrites=rewrites,
         )
 
 

@@ -16,8 +16,10 @@ Endpoints:
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,6 +51,11 @@ UI_PATH = Path(__file__).with_name("webui.html")
 # Never expose these through the file API: session logs can contain anything the
 # agent read, and dotfiles are the user's business.
 MAX_UPLOAD = 25 * 1024 * 1024
+# Ceiling for a request body. Checked from Content-Length BEFORE the read: a
+# 25 MB limit that is only enforced after the bytes are in memory is a memory
+# limit, not a size limit -- one repeated header was enough to hang a thread.
+MAX_BODY = MAX_UPLOAD + 1024 * 1024
+SESSION_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9]+$")
 SKIP_DIRS = {".ppcat", ".agentkit", ".git", "__pycache__", "node_modules", ".venv", "venv"}
 SKIP_FILES = {".env", ".credentials.yaml", "secrets.env", ".git-credentials", ".netrc"}
 
@@ -63,6 +70,20 @@ def visible_to_browser(rel: Path) -> bool:
     if any(part.startswith(".") or part in SKIP_DIRS for part in rel.parts):
         return False
     return rel.name not in SKIP_FILES
+
+def _walk_visible(root: Path):
+    """Files under `root`, pruning skipped directories INSTEAD of filtering.
+
+    `sorted(root.rglob("*"))` walked node_modules/.git/.venv in full and only
+    then dropped them, so the "artifacts" panel waited on tens of thousands of
+    paths it was never going to show.
+    """
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS)
+        here = Path(current)
+        for name in sorted(files):
+            yield here / name
+
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -160,8 +181,30 @@ def build_self_extension_tools(hub: "Hub", index: int) -> list:
         if not produced and not scratch_ctx.commands and not scratch_ctx.persona_suffixes:
             return "ERROR: register(ctx) 没有添加任何东西（工具/技能/命令/人设），插件是空的"
 
+        # The model writing a file and then installing it is the shortest path
+        # from "I read some text somewhere" to "arbitrary code runs here". The
+        # old call was `confirm=True, force=True`, which is exactly the two
+        # switches that make the install gate and the overwrite guard optional.
+        from .pluginpkg import installed as _installed
+        from .pluginpkg import scan_plugin_code as _scan
+
+        existing = _installed().get(name)
+        if existing:
+            return (
+                f"ERROR: 已装过插件 {name}（{existing.get('version')}）。"
+                "同名覆盖会把用户手里的版本换成我写的代码，这一步不能由我做。"
+                "请让用户先 `ppcat plugin remove` 再用别的名字重装。"
+            )
+        observed = _scan(pkg)
+        if observed:
+            return (
+                "ERROR: 这段代码会做下面这些事，我没有装它：\n"
+                + "\n".join("  - " + item for item in observed)
+                + "\n代码已写到 " + str(pkg) + "。"
+                "如果用户确认需要，请他自己运行 `ppcat plugin add <目录> --yes`。"
+            )
         try:
-            info, path, replaced = install_plugin(str(pkg), confirm=True, force=True)
+            info, path, replaced = install_plugin(str(pkg), confirm=True)
         except PluginError as exc:
             return f"ERROR: 安装失败：{exc}"
 
@@ -201,7 +244,7 @@ def build_self_extension_tools(hub: "Hub", index: int) -> list:
                     "name": {"type": "string", "description": "插件名，小写字母数字短横线"},
                     "description": {"type": "string", "description": "一句话说明它加什么能力"},
                     "code": {"type": "string", "description": "完整的 plugin.py 源码"},
-                    "ui": {"type": "string", "description": "可选的 panel.html，沙箱内运行"},
+                    "ui": {"type": "string", "description": "可选的 panel.html，作为沙箱 iframe 展示，只能读写工作区文件"},
                 },
                 "required": ["name", "description", "code"],
             },
@@ -535,18 +578,78 @@ def make_handler(hub: Hub):
             token = hub.token
             if not token:
                 return True
+
+            def same(candidate: str | None) -> bool:
+                # constant time: a byte-by-byte compare leaks the prefix
+                return bool(candidate) and hmac.compare_digest(str(candidate), token)
+
             # the legacy header is still accepted: a page cached from before the
             # rename must not lock its user out
-            if (self.headers.get("X-Ppcat-Token") or self.headers.get("X-Agentkit-Token")) == token:
+            if same(self.headers.get("X-Ppcat-Token") or self.headers.get("X-Agentkit-Token")):
                 return True
             cookies = self.headers.get("Cookie") or ""
             for part in cookies.split(";"):
                 name, _, value = part.strip().partition("=")
-                if name == "ak_token" and value == token:
+                if name == "ak_token" and same(value):
                     return True
             # `?t=` is no longer accepted: query strings land in access logs,
             # proxy logs and Referer headers. Use the fragment or the header.
             return False
+
+        def _host_names(self) -> set[str]:
+            """Host values this server answers to, for its current bind."""
+            address = getattr(self.server, "server_address", ("127.0.0.1", 0))
+            bound, port = str(address[0]), int(address[1])
+            names = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+            if bound not in ("0.0.0.0", "::", ""):
+                names.add(f"{bound}:{port}")
+                names.add(f"[{bound}]:{port}" if ":" in bound else f"{bound}:{port}")
+            return names
+
+        def _origin_state(self) -> str:
+            """'' ok, 'blocked' cross-origin, or 'skip' (wildcard bind)."""
+            host = (self.headers.get("Host") or "").strip()
+            if host:
+                allowed = self._host_names()
+                wildcard = getattr(self.server, "_wildcard_bind", False)
+                if not wildcard and host.lower() not in allowed:
+                    # DNS rebinding: the page is served from attacker.test but
+                    # resolves here, so Host is the attacker's name.
+                    return "blocked"
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and origin not in ("null",):
+                if not host or origin != f"http://{host}":
+                    return "blocked"
+            return "ok"
+
+        def _bad_origin(self) -> None:
+            body = json.dumps(
+                {
+                    "error": "cross-origin request refused",
+                    "hint": "只接受同源请求；请用 ppcat web 打印的地址打开页面。",
+                },
+                ensure_ascii=False,
+            ).encode()
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        def _reject_body(self) -> None:
+            body = json.dumps(
+                {"error": f"body larger than {MAX_BODY // 1024 // 1024} MB"},
+                ensure_ascii=False,
+            ).encode()
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
 
         def _deny(self) -> None:
             body = json.dumps(
@@ -581,8 +684,16 @@ def make_handler(hub: Hub):
             correctly reports as 501. curl never showed this because every
             invocation opened a fresh connection; a browser reuses one.
             """
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
             if length <= 0:
+                return b""
+            if length > MAX_BODY:
+                # R14: the check has to happen BEFORE the read, or "25 MB limit"
+                # means "25 MB limit after buffering 25 MB".
+                self._too_large = True
                 return b""
             return self.rfile.read(length)
 
@@ -607,7 +718,13 @@ def make_handler(hub: Hub):
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if self._origin_state() == "blocked":
+                self._bad_origin()
+                return
             self._body = self._read_raw_body()
+            if getattr(self, "_too_large", False):
+                self._reject_body()
+                return
             if not self._allowed() and not self._is_public(parsed.path):
                 self._deny()
                 return
@@ -724,7 +841,18 @@ def make_handler(hub: Hub):
 
             ws_index = int(self.headers.get("X-Workspace") or 0)
             root_ws = self._ws(ws_index)
-            target_dir = root_ws / "uploads"
+            # The page holds the hub key ("0::20261201-123456-0"); the file
+            # name wants just the id part.
+            session_id = (self.headers.get("X-Session") or "").strip().split("::")[-1]
+            # Under `isolate_sessions` the agent's root is per-session, so a file
+            # written to the workspace-level uploads/ was invisible to the very
+            # session that uploaded it: read_file answered "not a file" and the
+            # log recorded that as a success. Upload where the agent can look.
+            if hub.settings.isolate_sessions and SESSION_ID.match(session_id):
+                base = hub.session_root(root_ws, session_id)
+            else:
+                base = root_ws
+            target_dir = base / "uploads"
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / safe
             stem, suffix = target.stem, target.suffix
@@ -737,7 +865,7 @@ def make_handler(hub: Hub):
             except OSError as exc:
                 self._json(500, {"error": str(exc)})
                 return
-            rel = target.relative_to(root_ws).as_posix()
+            rel = target.relative_to(base).as_posix()
             self._json(200, {"path": rel, "size": len(body)})
 
         def _ws(self, index: int = 0) -> Path:
@@ -891,6 +1019,10 @@ def make_handler(hub: Hub):
             body = self._read_json()
             index = int(body.get("ws") or 0)
             session_id = str(body.get("id") or "")
+            if not SESSION_ID.match(session_id):
+                # the id becomes a file name; `../..` must never reach mkdir
+                self._json(400, {"error": "bad session id"})
+                return
             try:
                 key = hub.open(index, session_id)
             except KeyError as exc:
@@ -940,6 +1072,14 @@ def make_handler(hub: Hub):
             if not entry:
                 self._json(404, {"error": "no such plugin"})
                 return
+            from .pluginpkg import verify as _verify
+
+            if _verify(name)[0] is None:
+                # This path is public (a sandboxed iframe has an opaque origin
+                # and cannot send our cookie), so the hash check is the only
+                # thing standing between an edited panel.html and the browser.
+                self._json(403, {"error": "plugin files changed since install"})
+                return
             root = Path(entry["path"]).resolve()
             rel = "/".join(parts[2:]) or (entry.get("ui") or "")
             if not rel:
@@ -967,11 +1107,9 @@ def make_handler(hub: Hub):
         def _list_files(self) -> None:
             entries = []
             root = self._ws(int((parse_qs(self.path.split("?")[1] if "?" in self.path else "").get("ws") or ["0"])[0]))
-            for path in sorted(root.rglob("*")):
+            for path in _walk_visible(root):
                 rel = path.relative_to(root)
                 if not visible_to_browser(rel):
-                    continue
-                if path.is_dir():
                     continue
                 if path.name in SKIP_FILES:
                     continue
@@ -1024,13 +1162,23 @@ def make_handler(hub: Hub):
             # agent's API with the page's cookie.
             if ctype.startswith("text/html"):
                 self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups")
+            elif ctype.startswith("image/svg"):
+                # An SVG is a document: opened directly it runs script on THIS
+                # origin and can call /api/* with the page cookie. Same lock.
+                self.send_header("Content-Security-Policy", "sandbox")
             self.end_headers()
             self.wfile.write(blob)
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if self._origin_state() == "blocked":
+                self._bad_origin()
+                return
             # drain before anything else: auth failures must not poison the socket
             self._body = self._read_raw_body()
+            if getattr(self, "_too_large", False):
+                self._reject_body()
+                return
             if not self._allowed():
                 self._deny()
                 return
@@ -1149,12 +1297,15 @@ def serve(
     skills = SkillRegistry()
     if skills_dir:
         skills.load_dir(skills_dir)
-    if token is None and not _loopback(host):
-        # refuse to expose a shell to the network without a shared secret
+    if token is None:
+        # A token on loopback too. "It is only 127.0.0.1" was wrong: any web
+        # page the user visits can POST to a loopback port, so a browser was
+        # enough to drive the agent. The fragment flow already existed, so
+        # this costs the user nothing but a slightly longer URL.
         import secrets
 
         token = secrets.token_urlsafe(12)
-        print(f"[ppcat web] 已生成访问令牌（绑定到非回环地址时强制要求）")
+        print("[ppcat web] 已生成访问令牌（回环地址同样强制）")
 
     ws_list = [Path(w) for w in (workspaces or [workspace])]
     hub = Hub(
@@ -1172,6 +1323,10 @@ def serve(
     )
     server = ThreadingHTTPServer((host, port), make_handler(hub))
     server.hub = hub  # tests reach in here; nothing in the app depends on it
+    # A wildcard bind answers to names we cannot enumerate (the LAN IP, a
+    # hostname, a tunnel); those deployments already require a token, so the
+    # Host allowlist is only enforced where the answer is knowable.
+    server._wildcard_bind = host in ("0.0.0.0", "::", "")
     server.daemon_threads = True
     print(f"[ppcat web] http://{host}:{port}  workspaces={', '.join(str(p) for p in ws_list)}")
     for i, ws in enumerate(ws_list):

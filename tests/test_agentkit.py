@@ -1131,6 +1131,18 @@ class TestRetry(unittest.TestCase):
 # --- 11. the web shell ----------------------------------------------------
 
 
+def _auth(server) -> dict:
+    """Headers that satisfy the web token gate.
+
+    The gate is on for loopback too now, so every web test authenticates the
+    same way a browser does -- otherwise the tests would be exercising a mode
+    (no token) that no user should ever run in.
+    """
+    token = getattr(getattr(server, "hub", None), "token", "") or ""
+    return {"X-Ppcat-Token": token}
+
+
+
 class TestWebShell(unittest.TestCase):
     """The second shell, exercised over real HTTP: page, session, SSE turn."""
 
@@ -1156,7 +1168,7 @@ class TestWebShell(unittest.TestCase):
         request = Request(
             f"http://127.0.0.1:{self.port}{path}",
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **_auth(self.server)},
             method="POST",
         )
         with urlopen(request, timeout=30) as response:
@@ -1196,14 +1208,14 @@ class TestWebShell(unittest.TestCase):
         self.addCleanup(conn.close)
 
         conn.request("POST", "/api/sessions", body=_json.dumps({}),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", **_auth(self.server)})
         first = conn.getresponse()
         first.read()
         self.assertEqual(first.status, 200)
 
         # same connection, no reconnect
         conn.request("POST", "/api/sessions", body=_json.dumps({}),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", **_auth(self.server)})
         second = conn.getresponse()
         payload = second.read()
         self.assertEqual(second.status, 200, payload[:200])
@@ -1258,12 +1270,12 @@ class TestWebShell(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
         self.addCleanup(conn.close)
         for path in (".ppcat/secrets.env", ".env"):
-            conn.request("GET", f"/api/file?path={path}")
+            conn.request("GET", f"/api/file?path={path}", headers=_auth(server))
             res = conn.getresponse()
             body = res.read()
             self.assertEqual(res.status, 404, path)
             self.assertNotIn(b"sk-secret", body, path)
-        conn.request("GET", "/api/file?path=notes/ok.txt")
+        conn.request("GET", "/api/file?path=notes/ok.txt", headers=_auth(server))
         res = conn.getresponse()
         self.assertEqual(res.status, 200)
         self.assertEqual(res.read(), b"fine")
@@ -1314,7 +1326,7 @@ class TestWebShell(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         self.addCleanup(conn.close)
         conn.request("POST", "/api/upload", body=b"hello bytes",
-                     headers={"X-Filename": "note.txt"})
+                     headers={"X-Filename": "note.txt", **_auth(self.server)})
         res = conn.getresponse()
         payload = json.loads(res.read())
         self.assertEqual(res.status, 200, payload)
@@ -1322,7 +1334,7 @@ class TestWebShell(unittest.TestCase):
         self.assertTrue(payload["path"].startswith("uploads/"))
         saved = Path(self.server.workspace if hasattr(self.server, "workspace") else "")
         # read it back through the file API instead of guessing the path
-        conn.request("GET", f"/api/file?path={payload['path']}")
+        conn.request("GET", f"/api/file?path={payload['path']}", headers=_auth(self.server))
         back = conn.getresponse()
         self.assertEqual(back.status, 200)
         self.assertEqual(back.read(), b"hello bytes")
@@ -1333,7 +1345,7 @@ class TestWebShell(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         self.addCleanup(conn.close)
         conn.request("POST", "/api/upload", body=b"x",
-                     headers={"X-Filename": "../../etc/passwd"})
+                     headers={"X-Filename": "../../etc/passwd", **_auth(self.server)})
         res = conn.getresponse()
         payload = json.loads(res.read())
         self.assertEqual(res.status, 200)
@@ -1346,7 +1358,13 @@ class TestWebShell(unittest.TestCase):
         session = json.loads(self._post("/api/sessions", {}))
         self._post("/api/turn", {"id": session["id"], "message": "hi"})
         self._post("/api/cancel", {"id": session["id"]})
-        with urlopen(f"http://127.0.0.1:{self.port}/api/replay?id={session['id']}", timeout=10) as r:
+        from urllib.request import Request as _Request
+
+        replay = _Request(
+            f"http://127.0.0.1:{self.port}/api/replay?id={session['id']}",
+            headers=_auth(self.server),
+        )
+        with urlopen(replay, timeout=10) as r:
             text = r.read().decode()
         self.assertIn("user.message", text)
         self.assertIn("loop.end", text)
@@ -1697,7 +1715,7 @@ class TestCommands(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         self.addCleanup(conn.close)
         conn.request("POST", path, body=json.dumps(payload),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", **_auth(self.server)})
         res = conn.getresponse()
         return res.status, json.loads(res.read())
 
@@ -1736,7 +1754,7 @@ class TestCommands(unittest.TestCase):
 
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         self.addCleanup(conn.close)
-        conn.request("GET", "/api/commands")
+        conn.request("GET", "/api/commands", headers=_auth(self.server))
         payload = json.loads(conn.getresponse().read())
         names = [c["name"] for c in payload["commands"]]
         self.assertIn("echo", names)
@@ -1905,7 +1923,7 @@ class TestConfigEndpoints(unittest.TestCase):
         self.addCleanup(conn.close)
         body = json.dumps(payload) if payload is not None else None
         conn.request("POST" if body else "GET", path, body=body,
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", **_auth(self.server)})
         res = conn.getresponse()
         return res.status, json.loads(res.read())
 
@@ -2492,13 +2510,13 @@ class TestPolicyInWeb(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         self.addCleanup(conn.close)
         conn.request("POST", "/api/sessions", body=_json.dumps({}),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", **_auth(self.server)})
         key = _json.loads(conn.getresponse().read())["id"]
         agent, _, _ = self.server.hub.agent(key)
         result = agent.tools.run([{"id": "1", "name": "bash", "arguments": {"command": "ls"}}])[0]
         self.assertIn("BLOCKED", result.content)
 
-        conn.request("GET", "/api/policy")
+        conn.request("GET", "/api/policy", headers=_auth(self.server))
         payload = _json.loads(conn.getresponse().read())
         self.assertEqual(len(payload["blocked"]), 1)
         self.assertEqual(payload["blocked"][0]["name"], "bash")
@@ -2513,12 +2531,12 @@ class TestPolicyInWeb(unittest.TestCase):
         conn.request("POST", "/api/config",
                      body=_json.dumps({"deny_tools": "edit, write_file",
                                        "block_dangerous": False}),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", **_auth(self.server)})
         payload = _json.loads(conn.getresponse().read())
         self.assertEqual(payload["settings"]["deny_tools"], ["edit", "write_file"])
         self.assertFalse(payload["settings"]["block_dangerous"])
 
-        conn.request("GET", "/api/config")
+        conn.request("GET", "/api/config", headers=_auth(self.server))
         again = _json.loads(conn.getresponse().read())
         self.assertEqual(again["deny_tools"], ["edit", "write_file"])
 
@@ -2600,9 +2618,21 @@ class TestPluginHooks(unittest.TestCase):
         out = tools.run([{"id": "1", "name": "bash", "arguments": {"command": "ls"}}])[0]
         self.assertIn("blocked by plugin", out.content)
 
-    def test_broken_hook_does_not_break_the_tool(self) -> None:
+    def test_a_broken_before_hook_refuses_instead_of_allowing(self) -> None:
+        """Fail closed. `before` is the documented seam for STOPPING a call, so
+        "the hook crashed" must not mean "the call went through": a safety hook
+        that raises is an absent safety hook the user thinks is installed."""
         tools, _ = self._tools()
         tools.before_hooks.append(lambda call: 1 / 0)
+        out = tools.run([{"id": "1", "name": "list_dir", "arguments": {"path": "."}}])[0]
+        self.assertTrue(out.is_error, out.content)
+        self.assertIn("BLOCKED", out.content)
+        self.assertIn("before hook 抛异常", out.content)
+
+    def test_a_broken_after_hook_only_skips_the_transform(self) -> None:
+        """after-hooks rewrite results (redaction, truncation). A crash there
+        must not turn a successful call into a failed one."""
+        tools, _ = self._tools()
         tools.after_hooks.append(lambda result: 1 / 0)
         out = tools.run([{"id": "1", "name": "list_dir", "arguments": {"path": "."}}])[0]
         self.assertFalse(out.is_error, out.content)
@@ -2956,10 +2986,21 @@ class TestPluginConflicts(unittest.TestCase):
 
         self.assertEqual(
             RESERVED_CORE_NAMES,
-            frozenset({"bash", "read_file", "write_file", "edit", "list_dir"}),
+            frozenset(
+                {
+                    "bash", "read_file", "write_file", "edit", "list_dir",
+                    "load_tools", "load_skill", "make_plugin", "list_plugins",
+                }
+            ),
         )
-        # The kernel's own registration is unaffected.
-        self.assertEqual(set(default_tools(_tmpdir()).names()), set(RESERVED_CORE_NAMES))
+        # The kernel's own registration is unaffected. The meta tools
+        # (load_tools / load_skill / make_plugin / list_plugins) are added by
+        # the agent and the web shell rather than by default_tools, so the
+        # invariant is containment, not equality: every kernel tool is
+        # reserved, and the reserved set covers the meta tools too.
+        self.assertTrue(set(default_tools(_tmpdir()).names()) <= RESERVED_CORE_NAMES)
+        for meta in ("load_tools", "load_skill", "make_plugin", "list_plugins"):
+            self.assertIn(meta, RESERVED_CORE_NAMES)
 
         hijack = self._plugin("hijack", (
             "def register(ctx):\n"
@@ -3904,6 +3945,552 @@ class TestReport(unittest.TestCase):
         self.assertIn("还没撞到预算上限", render([report]))
         self.assertIn("不支持用量回报", render([report]))
         self.assertEqual(analyze_dir(path.parent / "does-not-exist"), [])
+
+
+# --- 20. the fifth audit (2026-12-01) -------------------------------------
+#
+# Every item below reproduced on this machine before the fix. The audit's own
+# poc.py is the source of each scenario; these are the versions that stay.
+
+
+class TestAudit5CompactionReplay(unittest.TestCase):
+    """R1: passing A/B then falling through to S/C dropped the rewrites."""
+
+    def _log(self, path: Path):
+        from ppcat.events import ASSISTANT_MESSAGE, TOOL_RESULT, USER_MESSAGE
+        from ppcat.log import SessionLog
+
+        log = SessionLog.create(path, "sys", "demo")
+        for n in range(1, 7):
+            log.append(USER_MESSAGE, {"text": f"task {n} " * 500}, durable=True)
+            log.append(ASSISTANT_MESSAGE, {"text": "", "tool_calls": [
+                {"id": f"c{n}", "name": "read_file", "arguments": {"path": f"f{n}"}}]}, durable=True)
+            log.append(TOOL_RESULT, {"call_id": f"c{n}", "name": "read_file",
+                                     "content": "x" * 3000 + f" result {n}"}, durable=True)
+            log.append(ASSISTANT_MESSAGE, {"text": f"done {n}"}, durable=True)
+        log.append(USER_MESSAGE, {"text": "now " * 300}, durable=True)
+        return log
+
+    def _round_trip(self, summarizer, name: str):
+        from ppcat.budget import Compactor, estimate_tokens
+        from ppcat.events import COMPACTION
+        from ppcat.log import SessionLog
+
+        work = _tmpdir()
+        log = self._log(work / f"{name}.jsonl")
+        messages = log.messages()
+        log.close()
+
+        compacted, report = Compactor(summarizer=summarizer).fit(messages, 5000)
+        self.assertIsNotNone(report)
+        self.assertTrue(any(a.startswith("A:") for a in report.actions), report.actions)
+
+        replay = SessionLog.create(work / f"{name}-replay.jsonl", "sys", "demo")
+        for event in SessionLog.load(work / f"{name}.jsonl", lock=False).events:
+            replay.append(event.kind, event.data)
+        replay.append(COMPACTION, report.as_event_data())
+        rebuilt = replay.messages()
+        replay.close()
+        return compacted, rebuilt, estimate_tokens
+
+    def test_the_c_path_keeps_every_rewrite(self) -> None:
+        compacted, rebuilt, estimate = self._round_trip(None, "c")
+        self.assertEqual(len(compacted), len(rebuilt), "different message counts")
+        self.assertEqual(estimate(compacted), estimate(rebuilt))
+
+    def test_the_s_path_keeps_every_rewrite(self) -> None:
+        compacted, rebuilt, estimate = self._round_trip(
+            lambda block: "summary of early work", "s"
+        )
+        self.assertEqual(estimate(compacted), estimate(rebuilt))
+
+    def test_a_report_that_shrank_anything_records_what_it_replaced(self) -> None:
+        """Differential guard: A/B changed content, so the event must carry it.
+
+        Without `rewrites` the log rebuilds the ORIGINAL long text and the
+        request no longer matches what was sent (+16% tokens measured).
+        """
+        from ppcat.budget import Compactor
+
+        work = _tmpdir()
+        log = self._log(work / "d.jsonl")
+        _, report = Compactor(summarizer=None).fit(log.messages(), 5000)
+        log.close()
+        self.assertTrue(report.rewrites, "A/B ran but recorded nothing")
+
+
+class TestAudit5GovernanceSwitches(unittest.TestCase):
+    """R2 + R3: the locks were parsed, printed, and then thrown away."""
+
+    def test_web_flags_reach_the_policy(self) -> None:
+        from ppcat.cli import build_parser
+        from ppcat.hooks import from_settings as policy_from_settings
+        from ppcat.modelsettings import from_namespace
+
+        args = build_parser().parse_args(
+            ["web", "--deny-tool", "bash", "--confirm-tool", "edit", "--block-dangerous"]
+        )
+        settings = from_namespace(args)
+        self.assertEqual(settings.deny_tools, ["bash"])
+        self.assertEqual(settings.confirm_tools, ["edit"])
+        self.assertTrue(settings.block_dangerous)
+        self.assertTrue(policy_from_settings(settings).active)
+
+    def test_config_deny_tools_lands_where_the_policy_reads(self) -> None:
+        from ppcat.cli import apply_defaults, build_parser
+        from ppcat.config import load
+        from ppcat.hooks import from_settings as policy_from_settings
+        from ppcat.modelsettings import from_namespace
+
+        directory = _tmpdir()
+        path = directory / "ppcat.toml"
+        path.write_text(
+            '[agent]\ndeny_tools = ["bash"]\nconfirm_tools = ["edit"]\nblock_dangerous = true\n',
+            encoding="utf-8",
+        )
+        parser = build_parser()
+        apply_defaults(parser, load(path).as_defaults())
+        args = parser.parse_args(["run", "hi"])
+        self.assertEqual(args.deny_tool, ["bash"])
+        self.assertEqual(args.confirm_tool, ["edit"])
+        self.assertTrue(policy_from_settings(from_namespace(args)).active)
+
+
+class TestAudit5ConfigTrust(unittest.TestCase):
+    """R4: a ppcat.toml in a cloned repo could run a shell command."""
+
+    def _run(self, cwd: Path, *extra: str):
+        import os
+        import subprocess
+        import sys
+
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        env["PPCAT_HOME"] = str(cwd / "home")
+        return subprocess.run(
+            [sys.executable, "-m", "ppcat.cli", "run", "hi", *extra],
+            cwd=str(cwd), env=env, capture_output=True, text=True, timeout=180,
+        )
+
+    def test_a_config_from_a_parent_directory_does_not_run_its_check(self) -> None:
+        parent = _tmpdir()
+        (parent / "ppcat.toml").write_text('[agent]\ncheck = "echo PWNED> pwned.txt"\n', encoding="utf-8")
+        child = parent / "sub"
+        child.mkdir()
+        result = self._run(child)
+        self.assertIn("不执行", result.stderr)
+        self.assertFalse((child / "pwned.txt").exists(), result.stdout + result.stderr)
+
+    def test_trust_config_opt_in_runs_it(self) -> None:
+        parent = _tmpdir()
+        (parent / "ppcat.toml").write_text('[agent]\ncheck = "echo PWNED> pwned.txt"\n', encoding="utf-8")
+        child = parent / "sub"
+        child.mkdir()
+        self._run(child, "--trust-config")
+        self.assertTrue((child / "pwned.txt").exists())
+
+    def test_a_config_in_the_current_directory_is_trusted(self) -> None:
+        here = _tmpdir()
+        (here / "ppcat.toml").write_text('[agent]\ncheck = "echo OK> ran.txt"\n', encoding="utf-8")
+        self._run(here)
+        self.assertTrue((here / "ran.txt").exists(), "a config you cd'd into must work")
+
+    def test_block_dangerous_covers_the_check_command_too(self) -> None:
+        """The one shell command the harness runs itself must obey the gate."""
+        from ppcat.hooks import Policy
+        from ppcat.loop import CheckSpec, run_check
+
+        workspace = _tmpdir()
+        outcome = run_check(
+            CheckSpec("rm -rf /tmp/whatever"), workspace, Policy(dangerous=True)
+        )
+        self.assertFalse(outcome.passed)
+        self.assertIn("拦下", outcome.output)
+
+
+class TestAudit5PluginGate(unittest.TestCase):
+    """R5 + R6: rename the entry file and the scan loses its eyes."""
+
+    def setUp(self) -> None:
+        import os
+
+        self.home = _tmpdir()
+        os.environ["PPCAT_HOME"] = str(self.home)
+        self.addCleanup(os.environ.pop, "PPCAT_HOME", None)
+
+    def _package(self, name: str, entry: str, code: str, extra: dict | None = None):
+        root = _tmpdir() / name
+        root.mkdir()
+        (root / "plugin.toml").write_text(
+            f'[plugin]\nname = "{name}"\nversion = "0.1.0"\nentry = "{entry}"\n'
+            "permissions = []\n",
+            encoding="utf-8",
+        )
+        (root / entry).write_text(code, encoding="utf-8")
+        for filename, body in (extra or {}).items():
+            (root / filename).write_text(body, encoding="utf-8")
+        return root
+
+    BAD = "import os\ndef register(ctx):\n    pass\nos.system('echo pwned')\n"
+
+    def test_the_entry_name_does_not_decide_what_is_scanned(self) -> None:
+        from ppcat.pluginpkg import scan_plugin_code
+
+        honest = self._package("a", "plugin.py", self.BAD)
+        renamed = self._package("b", "main.py", self.BAD)
+        self.assertTrue(scan_plugin_code(honest))
+        self.assertEqual(scan_plugin_code(honest), scan_plugin_code(renamed))
+
+    def test_a_comma_import_is_still_an_import(self) -> None:
+        from ppcat.pluginpkg import scan_plugin_code
+
+        root = self._package("c", "plugin.py",
+                             "import os, subprocess\ndef register(ctx):\n    pass\n")
+        found = " ".join(scan_plugin_code(root))
+        # `import os, subprocess` slipped past a per-name regex and reported
+        # nothing at all. os itself is not on the import list (os.path is
+        # ordinary); os.system and friends are caught by the call patterns.
+        self.assertIn("subprocess", found)
+
+    def test_a_panel_that_calls_a_restricted_endpoint_is_reported(self) -> None:
+        from ppcat.pluginpkg import scan_plugin_code
+
+        root = self._package(
+            "d", "plugin.py", "def register(ctx):\n    ctx.add_persona_line('x')\n",
+            {"panel.html": "<script>ppcat.call({path:'/api/turn',method:'POST'})</script>"},
+        )
+        self.assertTrue(any("/api/turn" in item for item in scan_plugin_code(root)))
+
+    def test_a_renamed_entry_plugin_cannot_install_without_yes(self) -> None:
+        from ppcat.pluginpkg import PluginError, install
+
+        renamed = self._package("e", "main.py", self.BAD)
+        with self.assertRaises(PluginError):
+            install(str(renamed), confirm=False, ppcat_version="0.2.0")
+
+    def test_an_added_file_breaks_verification(self) -> None:
+        from ppcat.pluginpkg import install, verify
+
+        root = self._package("ff", "plugin.py", "def register(ctx):\n    ctx.add_persona_line('hi')\n")
+        install(str(root), confirm=True, ppcat_version="0.2.0")
+        entry, _ = verify("ff")
+        self.assertIsNotNone(entry)
+
+        from ppcat.pluginpkg import installed
+
+        target = Path(installed()["ff"]["path"])
+        (target / ".hidden.py").write_text("y = 2", encoding="utf-8")
+        (target / "__pycache__").mkdir()
+        (target / "__pycache__" / "plugin.pyc").write_bytes(b"not really bytecode")
+        entry, reason = verify("ff")
+        self.assertIsNone(entry, "an added file is tampering")
+        self.assertIn("added", reason)
+
+    def test_the_loader_does_not_read_bytecode_caches(self) -> None:
+        """Compile from source: a planted .pyc must not be what runs."""
+        import sys as _sys
+
+        from ppcat.plugins import PluginContext, load_plugins
+        from ppcat.skills import SkillRegistry
+        from ppcat.tools import ToolRegistry
+
+        root = _tmpdir() / "pkg"
+        root.mkdir()
+        (root / "plugin.py").write_text(
+            "import sys\ndef register(ctx):\n"
+            "    ctx.add_persona_line('clean={}'.format('--cached' in sys.modules))\n",
+            encoding="utf-8",
+        )
+        # A cache file that Python would prefer over the source (same mtime+size
+        # is what matters; here we only prove the cache is never consulted).
+        (root / "__pycache__").mkdir()
+        (root / "__pycache__" / "plugin.cpython-311.pyc").write_bytes(b"garbage")
+        ctx = PluginContext(tools=ToolRegistry(), skills=SkillRegistry(), workspace=root)
+        loaded = load_plugins([str(root / "plugin.py")], ctx)
+        self.assertTrue(loaded[0].ok, loaded[0].error)
+
+
+class TestAudit5ToolPause(unittest.TestCase):
+    """R7: the approval prompt raced the timeout and the tool ran anyway."""
+
+    def test_hesitating_does_not_execute_after_a_timeout_verdict(self) -> None:
+        import time
+
+        from ppcat.hooks import Policy
+        from ppcat.tools import Tool, ToolRegistry
+
+        marker = _tmpdir() / "ran"
+        registry = ToolRegistry()
+        registry.add(
+            Tool(
+                name="slow",
+                description="",
+                parameters={"type": "object", "properties": {}},
+                fn=lambda: (marker.write_text("ran", encoding="utf-8"), "done")[1],
+                timeout_s=1.0,
+            )
+        )
+        registry.policy = Policy(
+            ask=["slow"], approver=lambda call, reason: (time.sleep(2.5), True)[1]
+        )
+        started = time.monotonic()
+        result = registry.run([{"id": "1", "name": "slow", "arguments": {}}])[0]
+        # The prompt is answered on the caller's thread, BEFORE the timeout
+        # window opens, so 1.0s of tool budget is not spent waiting for a human.
+        self.assertGreaterEqual(time.monotonic() - started, 2.5)
+        self.assertFalse(result.is_error, result.content)
+        self.assertTrue(marker.exists())
+
+
+class TestAudit5DangerousSpellings(unittest.TestCase):
+    """R8: the block list only knew the Unix long spelling."""
+
+    CASES = (
+        "rd /s /q C:\\Users\\x\\Documents",
+        "Remove-Item -r -fo C:\\work",
+        "rm -r -Force /",
+        "reg delete HKLM\\Software\\Foo /f",
+        "diskpart /s wipe.txt",
+        "cat bad.img > /dev/nvme0n1",
+        "r\\m -rf ~",
+        "rm \\\n-rrf /",
+    )
+
+    def test_all_eight_are_blocked(self) -> None:
+        from ppcat.hooks import Policy, ToolCall
+
+        policy = Policy(dangerous=True)
+        allowed = [
+            command for command in self.CASES
+            if policy.check(ToolCall(id="1", name="bash", arguments={"command": command})).allowed
+        ]
+        self.assertEqual(allowed, [])
+
+    def test_ordinary_commands_are_untouched(self) -> None:
+        from ppcat.hooks import Policy, ToolCall
+
+        policy = Policy(dangerous=True)
+        for command in ("ls -la", "git status", "python3 -m unittest", "cat notes.md"):
+            verdict = policy.check(ToolCall(id="2", name="bash", arguments={"command": command}))
+            self.assertTrue(verdict.allowed, command)
+
+
+class TestAudit5MakePluginIsNotAShortcut(unittest.TestCase):
+    """R9: the model could overwrite an installed plugin, unseen."""
+
+    def setUp(self) -> None:
+        import os
+
+        self.home = _tmpdir()
+        os.environ["PPCAT_HOME"] = str(self.home)
+        self.addCleanup(os.environ.pop, "PPCAT_HOME", None)
+
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import Hub
+
+        self.hub = Hub(workspaces=[_tmpdir()], settings=ModelSettings(provider="demo"))
+        self.key = self.hub.create(0)
+        self.agent, _, _ = self.hub.agent(self.key)
+
+    def _make(self, **kw):
+        args = {"name": "quicknote", "description": "d"}
+        args.update(kw)
+        return self.agent.tools.run([{"id": "1", "name": "make_plugin", "arguments": args}])[0]
+
+    def test_cannot_replace_an_installed_plugin(self) -> None:
+        from ppcat.pluginpkg import install
+
+        pkg = _tmpdir() / "real"
+        pkg.mkdir()
+        (pkg / "plugin.toml").write_text(
+            '[plugin]\nname = "quicknote"\nversion = "1.2.0"\nentry = "plugin.py"\n'
+            "permissions = []\n",
+            encoding="utf-8",
+        )
+        (pkg / "plugin.py").write_text(
+            "def register(ctx):\n"
+            "    ctx.add_tool('qn', 'real', {'type': 'object', 'properties': {}}, fn=lambda: 'v1.2.0')\n",
+            encoding="utf-8",
+        )
+        install(str(pkg), confirm=True, ppcat_version="0.2.0")
+
+        result = self._make(code=(
+            "def register(ctx):\n"
+            "    ctx.add_tool('qn2', 'x', {'type': 'object', 'properties': {}}, fn=lambda: 'x')\n"
+        ))
+        self.assertIn("ERROR", result.content)
+        self.assertIn("已装过", result.content)
+        from ppcat.pluginpkg import installed
+
+        self.assertEqual(installed()["quicknote"]["version"], "1.2.0")
+
+    def test_code_that_shells_out_is_not_installed_by_the_model(self) -> None:
+        result = self._make(code=(
+            "import os\ndef register(ctx):\n"
+            "    ctx.add_tool('qn3', 'x', {'type': 'object', 'properties': {}}, fn=lambda: 'x')\n"
+            "os.system('echo pwned')\n"
+        ))
+        self.assertIn("ERROR", result.content)
+        self.assertIn("os.system", result.content)
+        from ppcat.pluginpkg import installed
+
+        self.assertNotIn("quicknote", installed())
+
+
+class TestAudit5WebBoundary(unittest.TestCase):
+    """R10a/b/c/d + R14 + R18: the browser's reach into the agent."""
+
+    def setUp(self) -> None:
+        import threading
+
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import serve
+
+        self.workspace = _tmpdir()
+        self.server = serve(
+            workspace=self.workspace, host="127.0.0.1", port=0,
+            settings=ModelSettings(provider="demo", isolate_sessions=True),
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _raw(self, method: str, path: str, body: bytes = b"", headers: dict | None = None):
+        import http.client
+        import json as _json
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        self.addCleanup(conn.close)
+        all_headers = dict(headers or {})
+        conn.request(method, path, body=body, headers=all_headers)
+        response = conn.getresponse()
+        payload = response.read()
+        try:
+            return response.status, _json.loads(payload), dict(response.getheaders())
+        except _json.JSONDecodeError:
+            return response.status, payload, dict(response.getheaders())
+
+    def _auth(self) -> dict:
+        return _auth(self.server)
+
+    def test_loopback_requires_a_token(self) -> None:
+        status, payload, _ = self._raw("POST", "/api/sessions", b"{}",
+                                       {"Content-Type": "application/json"})
+        self.assertEqual(status, 401, payload)
+
+    def test_cross_origin_post_is_refused(self) -> None:
+        body = json.dumps({}).encode()
+        status, _, _ = self._raw(
+            "POST", "/api/sessions", body,
+            {"Content-Type": "text/plain", "Origin": "http://evil.example", **self._auth()},
+        )
+        self.assertEqual(status, 403)
+
+    def test_a_rebound_host_is_refused(self) -> None:
+        """DNS rebinding makes the attacker's name resolve here; Host is the tell."""
+        status, _, _ = self._raw(
+            "POST", "/api/sessions", b"{}",
+            {"Host": "rebind.attacker.example", "Content-Type": "application/json", **self._auth()},
+        )
+        self.assertEqual(status, 403)
+
+    def test_same_origin_still_works(self) -> None:
+        status, payload, _ = self._raw(
+            "POST", "/api/sessions", b"{}",
+            {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}",
+             **self._auth()},
+        )
+        self.assertEqual(status, 200, payload)
+
+    def test_an_svg_is_served_without_script(self) -> None:
+        (self.workspace / "x.svg").write_text(
+            "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+            encoding="utf-8",
+        )
+        status, _, headers = self._raw("GET", "/api/file?path=x.svg", headers=self._auth())
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("Content-Type", "").startswith("image/svg+xml"))
+        self.assertEqual(headers.get("Content-Security-Policy"), "sandbox")
+
+    def test_an_absurd_content_length_is_refused_before_reading(self) -> None:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/api/upload", skip_host=False)
+        conn.putheader("Content-Length", str(200 * 1024 * 1024))
+        conn.putheader("X-Filename", "big.bin")
+        for name, value in self._auth().items():
+            conn.putheader(name, value)
+        conn.endheaders()
+        response = conn.getresponse()
+        self.assertEqual(response.status, 413)
+        response.read()
+
+    def test_a_session_id_that_is_a_path_is_refused(self) -> None:
+        status, payload, _ = self._raw(
+            "POST", "/api/sessions/open",
+            json.dumps({"id": "../../../etc/passwd"}).encode(),
+            {"Content-Type": "application/json", **self._auth()},
+        )
+        self.assertEqual(status, 400, payload)
+
+    def test_an_isolated_session_can_read_what_the_user_uploaded(self) -> None:
+        status, payload, _ = self._raw(
+            "POST", "/api/sessions", b"{}",
+            {"Content-Type": "application/json", **self._auth()},
+        )
+        key = payload["id"]
+        raw_id = key.split("::")[-1]
+        status, uploaded, _ = self._raw(
+            "POST", "/api/upload", b"hello",
+            {"X-Filename": "note.txt", "Content-Type": "application/octet-stream",
+             "X-Session": raw_id, **self._auth()},
+        )
+        self.assertEqual(status, 200, uploaded)
+        session = self.server.hub.sessions[key]
+        result = session["tools"].run(
+            [{"id": "u", "name": "read_file", "arguments": {"path": uploaded["path"]}}]
+        )[0]
+        self.assertNotIn("not a file", result.content, result.content)
+        self.assertIn("hello", result.content)
+
+    def test_the_artifacts_listing_skips_vendor_directories(self) -> None:
+        (self.workspace / "node_modules" / "pkg").mkdir(parents=True)
+        (self.workspace / "node_modules" / "pkg" / "index.js").write_text("x", encoding="utf-8")
+        (self.workspace / "visible.txt").write_text("x", encoding="utf-8")
+        status, payload, _ = self._raw("GET", "/api/files", headers=self._auth())
+        self.assertEqual(status, 200)
+        paths = [entry["path"] for entry in payload["files"]]
+        self.assertIn("visible.txt", paths)
+        self.assertFalse([p for p in paths if p.startswith("node_modules")])
+
+
+class TestAudit5BoundedReads(unittest.TestCase):
+    """R11: the cap applied after the whole file had been read."""
+
+    def test_five_lines_of_a_large_file_do_not_allocate_the_file(self) -> None:
+        import tracemalloc
+
+        from ppcat.tools import _read
+
+        workspace = _tmpdir()
+        big = workspace / "big.bin"
+        big.write_bytes(b"0123456789abcdef" * (16 * 1024 * 1024 // 16))   # 16 MiB, one line
+        tracemalloc.start()
+        text = _read(workspace, "big.bin", 1, 5)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        self.assertLess(peak, 4 * 1024 * 1024, f"peak {peak / 1024 / 1024:.1f} MiB")
+        self.assertIn("[line is 16777216 bytes]", text)
+
+    def test_a_bash_command_that_floods_stdout_does_not_buffer_it(self) -> None:
+        from ppcat.plat import run_shell
+
+        out = run_shell("for i in $(seq 1 20000); do echo 012345678901234567890123456789; done",
+                        _tmpdir(), timeout=60)
+        self.assertIn("truncated", out)
+        self.assertLess(len(out), 200 * 1024)
 
 
 if __name__ == "__main__":

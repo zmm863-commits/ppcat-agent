@@ -36,7 +36,10 @@ DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r"\brm\b[^\n]*--no-preserve-root", "rm 针对根目录"),
     (r"\bmkfs(\.\w+)?\b", "格式化文件系统"),
     (r"\bdd\s+[^\n]*\bof=/dev/", "直接写块设备"),
-    (r">\s*/dev/[sh]d[a-z]", "重定向到磁盘设备"),
+    # The device list used to be `[sh]d[a-z]` only, so writing to an SSD or an
+    # NVMe disk -- the default on anything modern -- went straight through.
+    (r">\s*/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk|mapper|md|sr|loop)", "重定向到磁盘设备"),
+    (r"\bwipefs\b", "擦除文件系统签名"),
     (r":\(\)\s*\{\s*:\|:&\s*\};:", "fork 炸弹"),
     (r"\bchmod\s+-R\s+777\s+/(\s|$)", "把根目录改成 777"),
     (r"\b(shutdown|reboot|halt|poweroff)\b", "关机/重启"),
@@ -58,7 +61,15 @@ DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r"\bformat\s+[a-zA-Z]:", "format 格式化磁盘"),
     (r"\bdel\s+/[a-zA-Z]*[fsq]", "del 静默递归删除"),
     (r"\brmdir\s+/[a-zA-Z]*s", "rmdir 递归删除"),
-    (r"\bRemove-Item\b[^\n]*-[a-zA-Z]*Recurse", "Remove-Item -Recurse"),
+    # `rd` is the spelling most people actually type for a recursive delete,
+    # and it was missing while `rmdir` was covered.
+    (r"\brd\b[^\n]*/s\b", "rd /s 递归删除"),
+    (r"\bdeltree\b", "deltree 递归删除"),
+    # PowerShell abbreviations: -r (recurse), -fo (force). Requiring the long
+    # spelling meant the short one -- what people actually type -- passed.
+    (r"(?i)\bRemove-Item\b[^\n]*\s-(?:r|rec|recurse|fo|force)\b", "Remove-Item -Recurse/-Force"),
+    (r"\breg\s+(?:delete|add)\b", "修改或删除注册表项"),
+    (r"\bdiskpart\b", "diskpart 磁盘分区脚本"),
     (r"\bcipher\s+/w", "cipher /w 擦除磁盘"),
 ]
 
@@ -149,8 +160,9 @@ class Policy:
             )
             if not command:
                 command = " ".join(str(v) for v in call.arguments.values() if isinstance(v, str))
+            probe = normalise_command(command)
             for pattern, label in DANGEROUS_PATTERNS:
-                if re.search(pattern, command):
+                if re.search(pattern, command) or (probe != command and re.search(pattern, probe)):
                     return self._record(call, f"命令命中危险模式（{label}），已拦截。如果确实要执行，请用户明确要求。")
 
         if name in self.ask:
@@ -176,53 +188,6 @@ class Policy:
         return Verdict(allowed=False, reason=reason, needs_approval=needs_approval)
 
 
-class HookChain:
-    """Policy plus plugin hooks, evaluated in a fixed order.
-
-    Policy first: a plugin may refuse what policy allowed, but it cannot undo a
-    refusal. That direction matters -- a plugin should not be able to weaken the
-    operator's rules by registering a hook that waves things through.
-    """
-
-    def __init__(self, policy: Policy | None = None):
-        self.policy = policy
-        self.before: list[Callable[[ToolCall], Any]] = []
-        self.after: list[Callable[[Any], Any]] = []
-
-    @property
-    def active(self) -> bool:
-        return bool(self.before or self.after or (self.policy is not None and self.policy.active))
-
-    def check(self, call: ToolCall) -> Verdict:
-        if self.policy is not None and self.policy.active:
-            verdict = self.policy.check(call)
-            if not verdict.allowed:
-                return verdict
-        for hook in self.before:
-            try:
-                outcome = hook(call)
-            except Exception as exc:  # noqa: BLE001 - a bad plugin hook is not a veto
-                continue
-            if outcome is None:
-                continue
-            if isinstance(outcome, Verdict):
-                if not outcome.allowed:
-                    return outcome
-            elif isinstance(outcome, str) and outcome:
-                return Verdict.deny(outcome)
-        return Verdict.allow()
-
-    def transform(self, result: Any) -> Any:
-        for hook in self.after:
-            try:
-                updated = hook(result)
-            except Exception:  # noqa: BLE001
-                continue
-            if updated is not None:
-                result = updated
-        return result
-
-
 def from_settings(settings: Any) -> Policy:
     """Build a policy from the config object the CLI and web share."""
     deny = list(getattr(settings, "deny_tools", []) or [])
@@ -244,6 +209,20 @@ def stdin_approver(call: ToolCall, reason: str) -> bool:
     except (EOFError, KeyboardInterrupt):
         return False
     return answer in ("y", "yes", "是")
+
+
+def normalise_command(text: str) -> str:
+    """Undo the two cheapest disguises a command can wear.
+
+        rm \\<newline>-rrf /     ->  rm  -rrf /
+        r\\m -rf ~               ->  rm -rf ~
+
+    Matching only the literal spelling meant `--block-dangerous` was bypassed by
+    a backslash. This is not a sandbox and does not pretend to be one: it is a
+    speed bump that should not be defeated by punctuation.
+    """
+    text = text.replace("\\\r\n", " ").replace("\\\n", " ")
+    return re.sub(r"\\([A-Za-z])", r"\1", text)
 
 
 def _norm(name: str) -> str:

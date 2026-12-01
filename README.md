@@ -10,7 +10,7 @@
 
 ## 它现在是什么
 
-内核四文件（事件/日志/循环/预算）**1,517 行**，整个包 7,200 行左右，**只用 Python 标准库**，Python 3.9 起。
+内核四文件（事件/日志/循环/预算）**1,540 行**，整个包 8,300 行左右，**只用 Python 标准库**，Python 3.9 起。
 
 | 已经有 | 还没有（等你来加） |
 |---|---|
@@ -79,7 +79,8 @@ ppcat run "做一个插件，把文本转成大写"
 
 ```bash
 ppcat run "..." --deny-tool bash        # 这个工具彻底不许用
-ppcat run "..." --block-dangerous       # 拦 rm -rf / mkfs / dd / shutdown
+ppcat run "..." --block-dangerous       # 拦常见删除/格式化拼写（rm -rf、rd /s、Remove-Item -r …）
+ppcat run "..." --trust-config          # 允许上级目录的配置执行 check / env_file / skills
 ppcat run "..." --confirm-tool edit     # 用之前问一声
 ```
 
@@ -133,6 +134,10 @@ git clone https://github.com/zmm863-commits/ppcat-agent.git
 cd ppcat-agent
 python3 -m ppcat.cli run "看看这个目录"
 ```
+
+> 在**信任的目录**里跑。`ppcat.toml` 里的 `check` 会在工作结束时执行一条 shell 命令，
+> 而配置文件是从当前目录往上找的——别人仓库里的那份也在其中。
+> 上级目录里的配置不会执行 `check / env_file / skills`，要用就加 `--trust-config`。
 
 不需要 pip、不需要联网装依赖。
 
@@ -353,7 +358,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：193 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：225 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -410,7 +415,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          193 个测试
+tests/          225 个测试
 bench/          性能基准
 ```
 

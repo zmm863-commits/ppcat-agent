@@ -153,17 +153,37 @@ def read_manifest(root: Path) -> Manifest:
 
 
 def _files(root: Path) -> dict[str, str]:
+    """Hash every file in the directory -- dotfiles and bytecode included.
+
+    Skipping them meant `verify()` said OK for a directory that had gained
+    `.hidden.py`, `.git/hooks/post-checkout` or `__pycache__/plugin.pyc`. The
+    last one is the one that matters: Python imports the cached bytecode, so
+    swapping it (and matching the source mtime) executed code the hashes never
+    covered. The loader no longer reads `__pycache__`, and an unexpected file
+    now counts as a change.
+    """
     out: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        rel = path.relative_to(root)
-        if any(part.startswith(".") for part in rel.parts) and rel.name != ".gitkeep":
-            continue
-        if "__pycache__" in rel.parts:
-            continue
-        out[rel.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        out[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     return out
+
+
+def _prune_package(root: Path) -> None:
+    """Remove what must never ship: build caches and dotfiles."""
+    for path in sorted(root.rglob("*"), reverse=True):
+        rel = path.relative_to(root)
+        if rel.name == ".gitkeep":
+            continue
+        if any(part.startswith(".") for part in rel.parts) or "__pycache__" in rel.parts:
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            elif path.exists():
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
 
 def _load_lock() -> dict[str, Any]:
@@ -247,26 +267,65 @@ _SUSPICIOUS_MODULE_CALLS = {
 }
 
 
+# A plugin's UI talks to the host through postMessage, which is proxied to these
+# two endpoints only (see webui.html). Anything else in a panel is a finding.
+_PANEL_ALLOWED_APIS = ("/api/file", "/api/upload")
+
+
 def scan_plugin_code(root: Path) -> list[str]:
-    """Report what a plugin's source visibly does, without running it."""
-    entry = root / "plugin.py"
-    if not entry.is_file():
-        return []
-    try:
-        source = entry.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
+    """Report what a plugin's files visibly do, without running any of it.
+
+    Every .py file is scanned, not just `plugin.py`: the manifest's `entry` may
+    name any file, so hardcoding the name meant renaming `plugin.py` to
+    `main.py` made `os.system(...)` invisible -- and invisible meant "installs
+    without --yes". `panel.html` is scanned too, because the UI can reach the
+    host's API through the message bridge.
+    """
+    sources: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".py", ".html", ".htm", ".js"):
+            continue
+        try:
+            sources.append(
+                (path.relative_to(root).as_posix(), path.read_text(encoding="utf-8", errors="replace"))
+            )
+        except OSError:
+            continue
 
     found: list[str] = []
-    for module, label in _SUSPICIOUS_IMPORTS.items():
-        if re.search(rf"^\s*(?:import\s+{module}\b|from\s+{module}\b)", source, re.M):
-            found.append(f"import {module} —— {label}")
-    for call, label in _SUSPICIOUS_CALLS.items():
-        if re.search(rf"\b{re.escape(call)}\s*\(", source):
-            found.append(f"{call}() —— {label}")
-    for (module, fn), label in _SUSPICIOUS_MODULE_CALLS.items():
-        if re.search(rf"\b{re.escape(module)}\.{re.escape(fn)}\b", source):
-            found.append(f"{module}.{fn} —— {label}")
+    # Only disambiguate by filename when there is more than one file it could
+    # mean. A package with a single .py is reported the same way whatever that
+    # file is called -- that is the whole point of scanning by content.
+    many_py = sum(1 for where, _ in sources if where.endswith(".py")) > 1
+
+    def note(text: str, where: str) -> None:
+        if where.endswith(".py") and not many_py:
+            item = text
+        elif where in ("plugin.py", "panel.html"):
+            item = text
+        else:
+            item = f"{where}: {text}"
+        if item not in found:
+            found.append(item)
+
+    for where, source in sources:
+        if where.lower().endswith(".py"):
+            for module, label in _SUSPICIOUS_IMPORTS.items():
+                # `import os, subprocess` used to slip past a per-name regex.
+                if re.search(rf"^\s*import\s+[^\n]*\b{re.escape(module)}\b", source, re.M):
+                    note(f"import {module} —— {label}", where)
+                if re.search(rf"^\s*from\s+{re.escape(module)}\b", source, re.M):
+                    note(f"import {module} —— {label}", where)
+            for call, label in _SUSPICIOUS_CALLS.items():
+                if re.search(rf"\b{re.escape(call)}\s*\(", source):
+                    note(f"{call}() —— {label}", where)
+            for (module, fn), label in _SUSPICIOUS_MODULE_CALLS.items():
+                if re.search(rf"\b{re.escape(module)}\.{re.escape(fn)}\b", source):
+                    note(f"{module}.{fn} —— {label}", where)
+        else:
+            for api in sorted(set(re.findall(r"/api/[a-z0-9_-]+", source))):
+                if api not in _PANEL_ALLOWED_APIS:
+                    note(f"界面直接调用 {api}（插件界面只允许 /api/file 与 /api/upload）", where)
     return found
 
 
@@ -353,6 +412,10 @@ def install(
     replaced = target.exists()
     staging = Path(tempfile.mkdtemp(prefix="ppcat-stage-")) / target.name
     shutil.copytree(root, staging)
+    # Hash what ships, and ship nothing that cannot be hashed: a cached .pyc or
+    # a dotfile in the package directory would otherwise become an "added" file
+    # the moment anything touched it, and the honest upgrade would fail.
+    _prune_package(staging)
 
     lock = _load_lock()
     installed = lock.get(manifest.name, {})

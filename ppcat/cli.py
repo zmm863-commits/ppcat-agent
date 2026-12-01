@@ -64,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"path to {CONFIG_NAME} (default: nearest one above cwd)",
     )
+    parser.add_argument(
+        "--trust-config",
+        action="store_true",
+        help=(
+            "trust executable keys (check / env_file / skills) in a config found "
+            "above cwd. Without this, only a config you named or one sitting in "
+            "cwd may run commands."
+        ),
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p: argparse.ArgumentParser) -> None:
@@ -101,6 +110,15 @@ def build_parser() -> argparse.ArgumentParser:
             help="load a plugin (repeatable). Plugins run with the agent's authority: no sandbox.",
         )
         p.add_argument("--skills", default=None, help="directory of skill .md files")
+        # Also accepted after the subcommand, because that is where people put
+        # flags. SUPPRESS: a subparser default would overwrite the value the
+        # top-level `ppcat --trust-config run` already parsed.
+        p.add_argument(
+            "--trust-config",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="trust check / env_file / skills in a config found above cwd",
+        )
         p.add_argument("--provider", default="demo", choices=["demo", "openai", "mock"])
         p.add_argument("--model", default=None, help="model id (openai provider)")
         p.add_argument("--base-url", default=None, help="OpenAI-compatible base URL")
@@ -827,6 +845,43 @@ def cmd_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+# A config file is not just data: three of its keys reach outside the process.
+#   check      -> runs a shell command after edits
+#   env_file   -> injects env vars that every child process inherits
+#   skills     -> puts text of its choosing into the system prompt
+# A config found by walking UP from cwd may have arrived with a cloned
+# repository, so those keys only run from a location the user actually chose.
+EXECUTABLE_CONFIG_KEYS = ("check", "env_file", "skills")
+
+
+def _config_trusted(
+    path: Path | None,
+    explicit: str | None,
+    trust_flag: bool,
+    workspace_arg: str | None,
+) -> tuple[bool, str]:
+    """Whether this config file may run the executable keys above."""
+    if path is None:
+        return True, "no config"
+    if trust_flag or os.environ.get("PPCAT_TRUST_CONFIG"):
+        return True, "--trust-config"
+    if explicit:
+        return True, "--config 显式指定"
+    directory = Path(path).resolve().parent
+    if directory == Path.cwd().resolve():
+        return True, "当前目录"
+    if workspace_arg:
+        try:
+            if directory == Path(workspace_arg).expanduser().resolve():
+                return True, "--workspace 指定"
+        except OSError:
+            pass
+    xdg = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+    if directory == (Path(xdg) / "ppcat").resolve():
+        return True, "用户级配置"
+    return False, f"从上层目录搜到的 {directory}"
+
+
 def load_env_file(path: str | None) -> int:
     """Minimal KEY=VALUE loader. Shell `source` is not portable, a parser is."""
     if not path:
@@ -877,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
     probe = argparse.ArgumentParser(add_help=False)
     probe.add_argument("--config", default=None)
     probe.add_argument("--workspace", default=None)
+    probe.add_argument("--trust-config", action="store_true")
     known, _ = probe.parse_known_args(argv)
     config_path = find_config(known.config)
     if config_path is None and known.workspace:
@@ -889,11 +945,29 @@ def main(argv: list[str] | None = None) -> int:
                 config_path = candidate
                 break
     config = Config()
+    trusted, trust_reason = _config_trusted(
+        config_path, known.config, known.trust_config, known.workspace
+    )
     if config_path is not None:
         try:
             config = load_config(config_path)
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] cannot read {config_path}: {exc}", file=sys.stderr)
+        if not trusted:
+            ignored = [k for k in EXECUTABLE_CONFIG_KEYS if k in config.values]
+            for key in ignored:
+                config.values.pop(key, None)
+            if ignored:
+                print(
+                    f"[config] 不执行 {config.path} 里的 {', '.join(ignored)}："
+                    f"这份配置{trust_reason}，不是你显式指定的。",
+                    file=sys.stderr,
+                )
+                print(
+                    "[config] 确认可信请加 --trust-config，"
+                    "或用 --config 指定，或把 ppcat.toml 放在当前目录。",
+                    file=sys.stderr,
+                )
 
     parser = build_parser()
     if config.values:
@@ -903,6 +977,7 @@ def main(argv: list[str] | None = None) -> int:
     # hand the resolved config location to subcommands (the settings page needs
     # to know exactly which file it is editing)
     args.config_path = str(config.path) if config.path else None
+    args.config_trusted = trusted
     if load_env_file(getattr(args, "env_file", None)):
         print(f"[env] loaded {args.env_file}", file=sys.stderr)
     handlers = {

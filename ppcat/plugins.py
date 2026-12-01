@@ -297,12 +297,18 @@ def load_plugins(paths: list[str] | None, ctx: PluginContext) -> list[LoadedPlug
             continue
         module_name = f"ppcat_plugin_{path.stem}_{abs(hash(str(path))) % 100000}"
         try:
-            spec = importlib.util.spec_from_file_location(module_name, path)
-            if spec is None or spec.loader is None:
-                raise ImportError("not a loadable python file")
-            module = importlib.util.module_from_spec(spec)
+            # Compile from the bytes on disk instead of going through
+            # importlib. importlib prefers `__pycache__/plugin.*.pyc` when its
+            # header matches the source's mtime and size, so a tampered .pyc
+            # plus a touched mtime executed code that the install-time hashes
+            # never saw. compile()+exec() reads no cache and writes none.
+            source_bytes = path.read_bytes()
+            import types as _types
+
+            module = _types.ModuleType(module_name)
+            module.__file__ = str(path)
             sys.modules[module_name] = module
-            spec.loader.exec_module(module)
+            exec(compile(source_bytes, str(path), "exec"), module.__dict__)  # noqa: S102
         except (Exception, SystemExit) as exc:  # noqa: BLE001
             # SystemExit inherits BaseException, so `except Exception` missed it
             # and a plugin calling sys.exit() killed the whole run -- despite

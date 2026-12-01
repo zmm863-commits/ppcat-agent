@@ -16,8 +16,9 @@
 
 ## 2.5 外部审计留下的问题
 
-三份外部审计已完成核实，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)。
-未处理的在下面第 3 节，其中 Web token 放在 URL query 里这条最该优先。
+四轮外部审计都已核实并处理，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)
+和 [docs/audit-2026-12-01.md](docs/audit-2026-12-01.md)（第五轮，21 项）。
+Web token 进 URL query 那条已在第四轮修掉，不再列在这里。剩下的在下面第 3 节。
 
 ## 3. 已知未处理
 

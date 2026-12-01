@@ -664,7 +664,13 @@ const $stage = document.body;   // 整页都可以当拖放目标
 async function uploadOne(file) {
   const res = await fetch('/api/upload', {
     method: 'POST',
-    headers: { 'X-Filename': encodeURIComponent(file.name), 'X-Workspace': String(wsIndex) },
+    headers: {
+      'X-Filename': encodeURIComponent(file.name),
+      'X-Workspace': String(wsIndex),
+      // 隔离模式下 agent 的根目录是「一会话一个」，上传要跟着写进去，
+      // 否则用户传了文件、模型却说找不到。
+      'X-Session': sessionId || '',
+    },
     body: file,
   });
   if (!res.ok) {
@@ -917,8 +923,26 @@ window.addEventListener('message', async (event) => {
   if (msg.type === 'ppcat.call') {
     const reply = (payload) => pluginFrame.contentWindow.postMessage(
       Object.assign({ type: 'ppcat.result', id: msg.id }, payload), '*');
+    // 白名单，不是建议。这条桥跑在宿主页面里，带着宿主的 cookie，
+    // 所以「插件界面能调什么」必须在这里定死，而不是由插件自己说。
+    const ALLOWED = [
+      { method: 'GET', pattern: /^\/api\/file(\?|$)/ },
+      { method: 'POST', pattern: /^\/api\/upload(\?|$)/ },
+    ];
+    const method = String(msg.method || 'GET').toUpperCase();
+    const target = String(msg.path || '');
+    const permitted = ALLOWED.some((rule) => rule.method === method && rule.pattern.test(target));
+    if (!permitted) {
+      reply({
+        ok: false,
+        status: 0,
+        data: '插件界面只能 GET /api/file 与 POST /api/upload；'
+            + '改配置、开会话、跑一轮这类接口不对插件开放。',
+      });
+      return;
+    }
     try {
-      const opts = { method: msg.method || 'GET', headers: {} };
+      const opts = { method, headers: {} };
       if (typeof msg.raw === 'string') {
         opts.headers['Content-Type'] = 'application/octet-stream';
         opts.body = new TextEncoder().encode(msg.raw);
@@ -933,6 +957,7 @@ window.addEventListener('message', async (event) => {
         }
       }
       opts.headers['X-Workspace'] = String(wsIndex);
+      opts.headers['X-Session'] = sessionId || '';
       const res = await fetch(msg.path, opts);
       const text = await res.text();
       let data = text;

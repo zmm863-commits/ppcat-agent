@@ -20,19 +20,25 @@ Policy(
 
 ## 危险模式清单
 
-不是沙箱，是**减速带**——拦住三种最常见的"把机器搞坏"。
+不是沙箱，是**减速带**——拦常见拼写，不是拦所有拼写。
 
 | 模式 | 拦什么 |
 |---|---|
-| `rm -rf` | 递归强删 |
-| `mkfs.*` / `dd of=/dev/` | 格式化、直写块设备 |
+| `rm -rf` / `rm -r -Force` | 递归强删（含 PowerShell 别名） |
+| `rd /s /q` / `rmdir /s` / `del /f /s` | Windows 递归删除 |
+| `Remove-Item -r` / `-fo` / `-Recurse` | PowerShell 缩写与全称 |
+| `mkfs.*` / `dd of=/dev/` / `> /dev/nvme0n1` | 格式化、直写块设备（sd/hd/vd/xvd/nvme/mmcblk 等） |
+| `reg delete` / `diskpart` / `format C:` | 注册表、分区、格式化 |
 | `:(){ :\|:& };:` | fork 炸弹 |
 | `curl ... \| sh` | 把网上下载的脚本直接执行 |
 | `shutdown` / `reboot` | 关机 |
 | `git push --force` | 强推覆盖远端 |
 
+反斜杠转义（`r\m -rf ~`）和续行（`rm \` + 换行 + `-rrf /`）会先被还原再匹配。
+
 **它拦不住有意为之的模型**，这点必须说清楚：Python 进程无法把自己关进沙箱。
-它的价值是拦住误伤和"一句话没说清就动手"。
+它的价值是拦住误伤和"一句话没说清就动手"。想绕过总有办法，
+比如 `python3 -c "import shutil; shutil.rmtree('/')"`——所以文档里不写"沙箱"两个字。
 
 ## 三种使用方式
 
@@ -51,6 +57,34 @@ block_dangerous = true
 ```
 
 设置页里也有三项：禁止工具、需批准、拦截危险命令。
+
+## 配置文件里能跑命令的三项
+
+`ppcat.toml` 有三项不只是数据，它们会伸出手去影响进程：
+
+| 键 | 效果 |
+|---|---|
+| `check` | 工作结束时执行一条 shell 命令（完成门） |
+| `env_file` | 把其中的 KEY=VALUE 注入环境变量，子进程全部继承 |
+| `skills` | 把其中的文字放进 system prompt |
+
+配置是**从当前目录往上找**的，所以从别人仓库的上级目录捡到一份 `ppcat.toml` 是可能的。
+因此这三项只在配置可信时执行：
+
+- `--config` 显式指定；
+- 或者配置就在**当前目录**（`cd` 进去的那个）；
+- 或者用户级配置 `~/.config/ppcat/ppcat.toml`；
+- 或者显式加 `--trust-config`（也有 `PPCAT_TRUST_CONFIG=1`）。
+
+不可信时的表现是**明确拒绝并说清原因**，不是静默忽略：
+
+```
+[config] 不执行 /repo/ppcat.toml 里的 check：这份配置从上层目录搜到的 /repo，不是你显式指定的。
+[config] 确认可信请加 --trust-config，或用 --config 指定，或把 ppcat.toml 放在当前目录。
+```
+
+另外，`check` 命令本身也要过 `--block-dangerous`：它是引擎自己跑的那条命令，
+不能成为唯一漏掉的那条。
 
 ## 拦截之后发生了什么
 

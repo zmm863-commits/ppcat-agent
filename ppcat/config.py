@@ -47,8 +47,12 @@ _KEYS: dict[str, tuple[str, type]] = {
     "max_tokens": ("max_tokens", int),
     "retries": ("retries", int),
     "isolate_sessions": ("isolate_sessions", bool),
-    "deny_tools": ("deny_tools", list),
-    "confirm_tools": ("confirm_tools", list),
+    # The argparse dests are singular (`--deny-tool` -> deny_tool); the config
+    # file keeps the plural spelling because it reads as a list. Mapping the
+    # plural key onto a plural dest meant the value landed on an attribute
+    # nothing ever read, so `deny_tools = ["bash"]` was silently dead config.
+    "deny_tools": ("deny_tool", list),
+    "confirm_tools": ("confirm_tool", list),
     "block_dangerous": ("block_dangerous", bool),
     "lazy_tools": ("lazy_tools", str),
     "check": ("check", str),
