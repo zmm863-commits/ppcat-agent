@@ -29,6 +29,7 @@ import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 WINDOWS = os.name == "nt"
 
@@ -149,11 +150,20 @@ def run_shell(command: str, cwd: Path, timeout: float = 60.0) -> str:
     options: dict = {}
     if WINDOWS:
         options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        # `shell=True` on Windows IS the explicit interpreter (`cmd.exe /c`),
+        # and it hands the raw string to it. Passing `[comspec, "/c", command]`
+        # instead let Python's list-to-command-line quoting escape the inner
+        # quotes, so `"C:\path\python.exe" "script.py"` arrived as
+        # \"C:\path\python.exe\" ... and cmd answered "not recognized".
+        # Any command that quotes a path was broken; CI found it, not me.
+        argv: Any = command
+        options["shell"] = True
     else:
+        argv = shell_argv(command)
         options["start_new_session"] = True   # so the whole group can be killed
     try:
         proc = subprocess.Popen(
-            shell_argv(command),
+            argv,
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
