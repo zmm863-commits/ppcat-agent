@@ -98,6 +98,10 @@ class Tool:
     # it, and its schema is not sent -- but its one-line summary is, inside the
     # loader tool's description.
     mounted: bool = True
+    # Who registered it ("kernel" or a plugin name). Only used to make a
+    # name-collision message actionable -- otherwise the author has to grep
+    # every installed plugin to find out who took the name.
+    owner: str = ""
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -148,7 +152,13 @@ class ToolRegistry:
                 f"starting with a letter, at most 64 characters"
             )
         if tool.name in self._tools:
-            raise ValueError(f"duplicate tool name: {tool.name}")
+            owner = getattr(self._tools[tool.name], "owner", "")
+            hint = f" (already provided by {owner!r})" if owner else ""
+            raise ValueError(
+                f"duplicate tool name: {tool.name}{hint}. Names are global across "
+                f"plugins; prefix yours with the plugin name, e.g. "
+                f"'myplugin_{tool.name}'."
+            )
         self._tools[tool.name] = tool
         return tool
 

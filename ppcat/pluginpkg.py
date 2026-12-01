@@ -79,6 +79,12 @@ class Manifest:
     min_ppcat: str = ""
     # Optional sandboxed UI: a self-contained HTML file inside the package.
     ui: str = ""
+    # Names this plugin claims (tools, commands, capabilities). Used at install
+    # time to catch two plugins that want the same name BEFORE the user runs
+    # them -- a runtime collision kills the second plugin entirely.
+    provides: list[str] = field(default_factory=list)
+    # Plugin names this one refuses to coexist with, declared by the author.
+    conflicts_with: list[str] = field(default_factory=list)
 
     def describe_permissions(self) -> list[str]:
         return [f"{p} —— {ALLOWED_PERMISSIONS.get(p, '未知权限')}" for p in self.permissions]
@@ -118,6 +124,15 @@ def read_manifest(root: Path) -> Manifest:
             raise PluginError("ui escapes the package directory")
         if not ui_target.is_file():
             raise PluginError(f"ui file not found: {ui}")
+    def _str_list(value: Any) -> list[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple)):
+            return [str(x).strip() for x in value if str(x).strip()]
+        return []
+
+    provides = _str_list(data.get("provides"))
+    conflicts_with = _str_list(data.get("conflicts_with"))
     perms = [str(p) for p in (data.get("permissions") or [])]
     unknown = [p for p in perms if p not in ALLOWED_PERMISSIONS]
     if unknown:
@@ -132,6 +147,8 @@ def read_manifest(root: Path) -> Manifest:
         permissions=perms,
         min_ppcat=str(data.get("min_ppcat") or data.get("min_agentkit") or ""),
         ui=ui,
+        provides=provides,
+        conflicts_with=conflicts_with,
     )
 
 
@@ -266,7 +283,35 @@ def install(
     if manifest.min_ppcat and ppcat_version:
         if _version_tuple(manifest.min_ppcat) > _version_tuple(ppcat_version):
             raise PluginError(
-                f"needs ppcat >= {manifest.min_ppcat}, this is {ppcat_version}"
+                f"{manifest.name} {manifest.version} needs ppcat >= {manifest.min_ppcat}, "
+                f"this is {ppcat_version}. Upgrade ppcat (`pip install -U ppcat-agent`) "
+                f"or install an older release of the plugin."
+            )
+
+    # Install-time collision check. Two plugins claiming the same name used to
+    # only fail at runtime, where the second one dies entirely -- the user finds
+    # out after installing both. Say it now, while the choice is still cheap.
+    lock_now = _load_lock()
+    for other_name, entry in lock_now.items():
+        if other_name == manifest.name:
+            continue
+        other_provides = entry.get("provides") or []
+        clash = sorted(set(manifest.provides) & set(other_provides))
+        if clash:
+            raise PluginError(
+                f"{manifest.name} and {other_name} both provide {clash}. "
+                f"Two plugins claiming one name collide at runtime and the second "
+                f"one fails to load. Remove one, or rename the capability."
+            )
+        if other_name in manifest.conflicts_with:
+            raise PluginError(
+                f"{manifest.name} declares conflicts_with {other_name!r}, "
+                f"which is already installed. Remove it first."
+            )
+        if manifest.name in (entry.get("conflicts_with") or []):
+            raise PluginError(
+                f"{other_name} declares conflicts_with {manifest.name!r}. "
+                f"Remove {other_name} first."
             )
 
     # Why the warning does not depend on the declaration:
@@ -338,6 +383,8 @@ def install(
 
     lock[manifest.name] = {
         "version": manifest.version,
+        "provides": manifest.provides,
+        "conflicts_with": manifest.conflicts_with,
         "description": manifest.description,
         "author": manifest.author,
         "ui": manifest.ui,

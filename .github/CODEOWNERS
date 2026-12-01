@@ -1,0 +1,25 @@
+# 谁对哪部分有裁决权。冲突发生在哪层，就由哪层的 owner 定。
+#
+# 空 owner 的目录 = 开放区，谁都能提，互不阻塞。
+
+# 内核：事件 / 日志 / 循环 / 预算。改动会影响全部下游，需核心维护者批准。
+/ppcat/                 @zmm863-commits
+
+# 协议规范：破坏性变更按主版本号走，见 docs/collaboration.md
+/protocol/              @zmm863-commits
+
+# 测试是验收基础，改测试需要额外说明理由
+/tests/                 @zmm863-commits
+
+# CI 配置最高敏感：它能决定什么算通过
+/.github/workflows/     @zmm863-commits
+
+# 插件区：开放。每个插件在自己的目录里，互不阻塞，不需要 owner 审批。
+/examples/plugins/
+
+# 文档：开放，改错别字直接提。
+/docs/
+
+# 顶层说明文件由维护者把关（措辞一致性）
+/README.md              @zmm863-commits
+/CONTRIBUTING.md        @zmm863-commits

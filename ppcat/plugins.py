@@ -91,6 +91,7 @@ class PluginContext:
                 max_output_chars=max_output_chars,
                 timeout_s=timeout_s,
                 mounted=mounted,
+                owner=self.current_plugin or "plugin",
             )
         )
 

@@ -2735,6 +2735,88 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11z. every shipped example plugin must actually work -------------------
+
+
+class TestExamplePlugins(unittest.TestCase):
+    """A conformance gate for the plugins in `examples/plugins/`.
+
+    Every contributed plugin passed review by hand, but nothing stopped a later
+    edit from breaking one. This runs them: manifest valid, registers cleanly,
+    declared permissions match what the code visibly does, and installing works.
+    """
+
+    def _examples(self):
+        import pathlib
+
+        return sorted(
+            p for p in (pathlib.Path(__file__).resolve().parents[1] / "examples" / "plugins").iterdir()
+            if p.is_dir()
+        )
+
+    def test_each_example_has_a_valid_manifest(self) -> None:
+        from ppcat.pluginpkg import read_manifest
+
+        examples = self._examples()
+        self.assertGreaterEqual(len(examples), 3)
+        for root in examples:
+            with self.subTest(plugin=root.name):
+                manifest = read_manifest(root)
+                self.assertTrue(manifest.name)
+                self.assertTrue(manifest.version)
+
+    def test_each_example_registers_cleanly_on_a_fresh_context(self) -> None:
+        from ppcat.plugins import PluginContext, load_plugins
+        from ppcat.skills import SkillRegistry
+        from ppcat.tools import default_tools
+
+        for root in self._examples():
+            with self.subTest(plugin=root.name):
+                workspace = _tmpdir()
+                registry = default_tools(workspace)
+                ctx = PluginContext(
+                    tools=registry, skills=SkillRegistry(), workspace=workspace,
+                    before_tool=registry.before_hooks, after_tool=registry.after_hooks,
+                )
+                loaded = load_plugins([str(root / "plugin.py")], ctx)
+                self.assertTrue(loaded[0].ok, loaded[0].error)
+
+    def test_declared_permissions_match_observed_behaviour(self) -> None:
+        """`permissions = []` must mean the code does not reach outside.
+
+        This is the check that keeps a contributed plugin honest: a plugin that
+        imports subprocess while declaring nothing would fail here.
+        """
+        from ppcat.pluginpkg import read_manifest, scan_plugin_code
+
+        for root in self._examples():
+            with self.subTest(plugin=root.name):
+                manifest = read_manifest(root)
+                observed = scan_plugin_code(root)
+                if not manifest.permissions:
+                    self.assertEqual(
+                        observed, [],
+                        f"{root.name} declares no permissions but scans as: {observed}",
+                    )
+
+    def test_each_example_installs_and_loads_by_name(self) -> None:
+        import os
+
+        from ppcat.pluginpkg import install
+
+        home = _tmpdir() / "home"
+        os.environ["PPCAT_HOME"] = str(home)
+        self.addCleanup(os.environ.pop, "PPCAT_HOME", None)
+
+        from ppcat.pluginpkg import read_manifest
+
+        for root in self._examples():
+            with self.subTest(plugin=root.name):
+                install(root, confirm=True)
+                installed = home / "plugins" / f"{read_manifest(root).name}-{read_manifest(root).version}"
+                self.assertTrue(installed.is_dir())
+
+
 # --- 11y. multi-plugin conflicts -------------------------------------------
 
 
