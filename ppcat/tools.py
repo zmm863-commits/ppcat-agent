@@ -110,6 +110,14 @@ class Tool:
         }
 
 
+# Names the kernel itself owns. A plugin must never take one of these: it would
+# shadow a capability the model (and the approval gate) assumes is the real one.
+# Today a plugin that tries is usually stopped by the duplicate check, but only
+# because the kernel happens to register first -- that is an accident of load
+# order, not a policy. This makes it a policy.
+RESERVED_CORE_NAMES = frozenset({"bash", "read_file", "write_file", "edit", "list_dir"})
+
+
 class ToolRegistry:
     """Tools, some always available, some dormant until the model asks.
 

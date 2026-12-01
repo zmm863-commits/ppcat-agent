@@ -66,6 +66,17 @@ class PluginContext:
         mounted: bool = True,
         handler: Callable[..., Any] | None = None,
     ) -> Tool:
+        # The kernel owns a few names. Taking one would shadow a capability the
+        # model and the approval gate assume is the real thing -- refusing it
+        # must not depend on the kernel having registered first.
+        from .tools import RESERVED_CORE_NAMES
+
+        if str(name or "") in RESERVED_CORE_NAMES:
+            raise ValueError(
+                f"tool name {name!r} is reserved by the kernel; a plugin may not "
+                f"replace a core capability. Pick another name, e.g. "
+                f"'myplugin_{name}'."
+            )
         # `handler=` is the name people (and models) reach for first. Accepting
         # both beats making every plugin author read the signature twice.
         fn = fn or handler
@@ -94,6 +105,15 @@ class PluginContext:
         args_hint: str = "",
         fn: Callable[[str], Any] | None = None,
     ) -> None:
+        tool_name = str(name or "")
+        from .tools import RESERVED_CORE_NAMES
+
+        if tool_name in RESERVED_CORE_NAMES:
+            raise ValueError(
+                f"tool name {tool_name!r} is reserved by the kernel; "
+                f"a plugin may not replace a core capability. Pick another name "
+                f"(prefix it, e.g. 'myplugin_{tool_name}')."
+            )
         handler = handler or fn
         if handler is None:
             raise ValueError("add_command needs a callable: pass handler=... (or fn=...)")
