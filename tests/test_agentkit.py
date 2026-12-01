@@ -4059,26 +4059,38 @@ class TestAudit5GovernanceSwitches(unittest.TestCase):
 class TestAudit5ConfigTrust(unittest.TestCase):
     """R4: a ppcat.toml in a cloned repo could run a shell command."""
 
-    def _run(self, cwd: Path, *extra: str):
+    def _run(self, cwd: Path, *extra: str) -> str:
+        """Run the CLI in `cwd` and return stdout+stderr as text.
+
+        Bytes, decoded here: the child's console encoding differs per platform
+        (cp1252 on a Windows runner, UTF-8 here), and asking subprocess to
+        decode with text=True made the same assertion fail on one and pass on
+        the other.
+        """
         import os
         import subprocess
         import sys
 
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
         env["PPCAT_HOME"] = str(cwd / "home")
-        return subprocess.run(
+        env["PYTHONIOENCODING"] = "utf-8"
+        done = subprocess.run(
             [sys.executable, "-m", "ppcat.cli", "run", "hi", *extra],
-            cwd=str(cwd), env=env, capture_output=True, text=True, timeout=180,
+            cwd=str(cwd), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
         )
+        return (done.stdout or b"").decode("utf-8", "replace") + (
+            done.stderr or b""
+        ).decode("utf-8", "replace")
 
     def test_a_config_from_a_parent_directory_does_not_run_its_check(self) -> None:
         parent = _tmpdir()
         (parent / "ppcat.toml").write_text('[agent]\ncheck = "echo PWNED> pwned.txt"\n', encoding="utf-8")
         child = parent / "sub"
         child.mkdir()
-        result = self._run(child)
-        self.assertIn("不执行", result.stderr)
-        self.assertFalse((child / "pwned.txt").exists(), result.stdout + result.stderr)
+        output = self._run(child)
+        self.assertIn("不执行", output)
+        self.assertFalse((child / "pwned.txt").exists(), output)
 
     def test_trust_config_opt_in_runs_it(self) -> None:
         parent = _tmpdir()

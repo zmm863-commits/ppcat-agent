@@ -1294,6 +1294,13 @@ def serve(
     settings: ModelSettings | None = None,
     config_path: Path | str | None = None,
 ) -> ThreadingHTTPServer:
+    # serve() is a public entry point and it prints Chinese. On a Windows
+    # console whose code page is cp1252/cp936 that print raises
+    # UnicodeEncodeError before a single request is served -- which is exactly
+    # how the Windows CI job found it.
+    from .plat import use_utf8_output
+
+    use_utf8_output()
     skills = SkillRegistry()
     if skills_dir:
         skills.load_dir(skills_dir)
