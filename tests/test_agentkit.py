@@ -4497,10 +4497,16 @@ class TestAudit5BoundedReads(unittest.TestCase):
         self.assertIn("[line is 16777216 bytes]", text)
 
     def test_a_bash_command_that_floods_stdout_does_not_buffer_it(self) -> None:
+        """Spelled without bash-isms on purpose: the same command has to run
+        under cmd.exe on Windows, or this test only proves Linux works."""
+        import sys
+
         from ppcat.plat import run_shell
 
-        out = run_shell("for i in $(seq 1 20000); do echo 012345678901234567890123456789; done",
-                        _tmpdir(), timeout=60)
+        workspace = _tmpdir()
+        flood = workspace / "flood.py"
+        flood.write_text("import sys\nsys.stdout.write('x' * 300000)\n", encoding="utf-8")
+        out = run_shell(f'"{sys.executable}" "{flood}"', workspace, timeout=60)
         self.assertIn("truncated", out)
         self.assertLess(len(out), 200 * 1024)
 
