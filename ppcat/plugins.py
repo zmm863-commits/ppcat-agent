@@ -43,10 +43,17 @@ class PluginContext:
     # name -> {"description", "handler", "args_hint"}. A command runs directly,
     # without the model: instant, free, and deterministic.
     commands: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Which plugin registered each command. The web shell rebuilds a session's
+    # plugins on every session while sharing one command table, so the same
+    # plugin re-registers its own names constantly; that is not a conflict.
+    _command_owner: dict[str, str] = field(default_factory=dict)
     # Hooks a plugin can install. before_tool may refuse a call; after_tool may
     # rewrite its result (redaction, truncation, annotation).
     before_tool: list[Callable[..., Any]] = field(default_factory=list)
     after_tool: list[Callable[..., Any]] = field(default_factory=list)
+    # Set by load_plugins while a plugin's register() runs, so hooks can be
+    # attributed to the plugin that added them.
+    current_plugin: str = ""
 
     def add_tool(
         self,
@@ -93,6 +100,16 @@ class PluginContext:
         clean = name.strip().lstrip("/")
         if not clean or " " in clean:
             raise ValueError(f"bad command name: {name!r}")
+        owner = self._command_owner.get(clean)
+        if owner is not None and owner != (self.current_plugin or ""):
+            # Tools and skills already refuse to share a name; commands used to
+            # overwrite silently, so typing /note could run a different plugin's
+            # handler with no indication. One contract, three resources.
+            raise ValueError(
+                f"duplicate command name: /{clean} is already registered by "
+                f"plugin {owner!r}; rename yours or drop the other plugin"
+            )
+        self._command_owner[clean] = self.current_plugin or ""
         self.commands[clean] = {
             "name": clean,
             "description": description,
@@ -100,19 +117,112 @@ class PluginContext:
             "args_hint": args_hint,
         }
 
-    def add_before_tool(self, fn: Callable[..., Any]) -> None:
-        """Inspect a call before it runs. Return None to pass, a string or a
-        Verdict to refuse."""
-        if not callable(fn):
-            raise ValueError("add_before_tool needs a callable: fn(call)")
-        self.before_tool.append(fn)
+    def snapshot(self) -> dict[str, Any]:
+        """Record what a plugin has registered so far, so a failure can undo it.
 
-    def add_after_tool(self, fn: Callable[..., Any]) -> None:
-        """Rewrite a result after it ran. Return the (possibly new) result, or
-        None to leave it alone."""
+        Without this, a plugin that raises halfway through register() leaves its
+        earlier registrations live: `ppcat tools` then shows a tool whose owning
+        plugin reports FAILED, and the model can call it.
+        """
+        return {
+            # Deep enough: `Tool` is mutable (the `mounted` flag flips), so keep
+            # the flag alongside the object rather than trusting the same object
+            # to still be untouched on rollback.
+            "tools": dict(self.tools._tools),
+            "mounted_flags": {n: t.mounted for n, t in self.tools._tools.items()},
+            "commands": dict(self.commands),
+            "command_owner": dict(self._command_owner),
+            "skills": self._skills_snapshot(),
+            "persona": list(self.persona_suffixes),
+            "before": list(self.before_tool),
+            "after": list(self.after_tool),
+        }
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        """Put the context back exactly as it was before the failed register()."""
+        self.tools._tools.clear()
+        self.tools._tools.update(snap["tools"])
+        for name, flag in snap.get("mounted_flags", {}).items():
+            if name in self.tools._tools:
+                self.tools._tools[name].mounted = flag
+        self.commands.clear()
+        self.commands.update(snap["commands"])
+        self._command_owner.clear()
+        self._command_owner.update(snap.get("command_owner", {}))
+        self._skills_restore(snap["skills"])
+        self.persona_suffixes[:] = snap["persona"]
+        self.before_tool[:] = snap["before"]
+        self.after_tool[:] = snap["after"]
+
+    def _skills_snapshot(self) -> Any:
+        skills = getattr(self.skills, "_skills", None)
+        if isinstance(skills, dict):
+            return dict(skills)
+        if isinstance(skills, list):
+            return list(skills)
+        return None
+
+    def _skills_restore(self, snap: Any) -> None:
+        if snap is None:
+            return
+        skills = getattr(self.skills, "_skills", None)
+        if isinstance(skills, dict) and isinstance(snap, dict):
+            skills.clear()
+            skills.update(snap)
+        elif isinstance(skills, list) and isinstance(snap, list):
+            skills[:] = snap
+
+    def _record_hook(self, bucket: str, fn: Callable[..., Any], priority: int) -> None:
+        """Attach ordering metadata to the callable itself.
+
+        The hook lists can be SHARED between PluginContext instances (the web
+        shell reuses one list across sessions), so per-context side tables go
+        out of sync. Attributes travel with the function.
+        """
         if not callable(fn):
-            raise ValueError("add_after_tool needs a callable: fn(result)")
-        self.after_tool.append(fn)
+            raise ValueError(f"add_{bucket}_tool: needs a callable")
+        try:
+            fn.__ppcat_plugin__ = self.current_plugin or "~"      # type: ignore[attr-defined]
+            fn.__ppcat_priority__ = int(priority)                  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):
+            pass
+        getattr(self, bucket).append(fn)
+
+    def drop_hooks_of(self, plugin: str) -> None:
+        """Remove every hook belonging to `plugin`, in place."""
+        for bucket in ("before_tool", "after_tool"):
+            hooks = getattr(self, bucket)
+            hooks[:] = [h for h in hooks if getattr(h, "__ppcat_plugin__", None) != plugin]
+
+    def sort_hooks(self) -> None:
+        """Order both hook chains deterministically, in place.
+
+        Key is (priority asc, plugin name asc). Python's sort is stable, so
+        hooks that tie on both keep their registration order. In place, because
+        `ctx.before_tool` IS `tools.before_hooks` -- rebinding would detach them.
+        """
+        for bucket in ("before_tool", "after_tool"):
+            hooks = getattr(self, bucket)
+            hooks.sort(key=lambda h: (
+                getattr(h, "__ppcat_priority__", 100),
+                getattr(h, "__ppcat_plugin__", "~"),
+            ))
+
+    def add_before_tool(self, fn: Callable[..., Any], priority: int = 100) -> None:
+        """Inspect a call before it runs. Return None to pass, a string or a
+        Verdict to refuse.
+
+        Lower `priority` runs first; ties break by plugin name, then by
+        registration order. Without this the chain followed `--plugin` order,
+        so `--plugin a --plugin b` and `--plugin b --plugin a` could produce
+        different results from the same two plugins.
+        """
+        self._record_hook("before_tool", fn, priority)
+
+    def add_after_tool(self, fn: Callable[..., Any], priority: int = 100) -> None:
+        """Rewrite a result after it ran. Return the (possibly new) result, or
+        None to leave it alone. Same ordering rules as add_before_tool."""
+        self._record_hook("after_tool", fn, priority)
 
     def add_persona_line(self, text: str) -> None:
         """Append one line to the persona (adding, never replacing)."""
@@ -129,6 +239,29 @@ class LoadedPlugin:
     path: str
     ok: bool
     error: str = ""
+
+
+def _plugin_dir_name(path: Path) -> str:
+    """Stable plugin identity for hook ordering.
+
+    The directory name, not the file name: every plugin entry is called
+    `plugin.py`, so a stem-based fallback would name them all "plugin" and the
+    tie-break would collapse back to load order.
+    """
+    parent = Path(path).parent
+    manifest = parent / "plugin.toml"
+    if manifest.is_file():
+        try:
+            text = manifest.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("name") and "=" in stripped:
+                value = stripped.split("=", 1)[1].strip().strip('\'"')
+                if value:
+                    return value
+    return parent.name or Path(path).stem
 
 
 def load_plugins(paths: list[str] | None, ctx: PluginContext) -> list[LoadedPlugin]:
@@ -160,12 +293,30 @@ def load_plugins(paths: list[str] | None, ctx: PluginContext) -> list[LoadedPlug
         if not callable(register):
             loaded.append(LoadedPlugin(str(path), False, "no register(ctx) function"))
             continue
+        # Everything this plugin registers lands in ctx, which can be shared
+        # across sessions (the web shell rebuilds a session's plugins while
+        # reusing one hook list). Drop this plugin's previous hooks first, or
+        # every new session adds another copy and one tool call ends up running
+        # the same hook N times.
+        identity = _plugin_dir_name(path)
+        ctx.drop_hooks_of(identity)
+        snapshot = ctx.snapshot()
+        ctx.current_plugin = identity
         try:
             register(ctx)
         except (Exception, SystemExit) as exc:  # noqa: BLE001
-            loaded.append(LoadedPlugin(str(path), False, f"register() raised: {type(exc).__name__}: {exc}"))
+            ctx.restore(snapshot)
+            loaded.append(
+                LoadedPlugin(
+                    str(path), False,
+                    f"register() raised: {type(exc).__name__}: {exc}"
+                    f" (rolled back; nothing from this plugin is active)",
+                )
+            )
             continue
+        ctx.current_plugin = ""
         loaded.append(LoadedPlugin(str(path), True))
+    ctx.sort_hooks()
     return loaded
 
 

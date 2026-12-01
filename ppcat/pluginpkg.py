@@ -310,16 +310,27 @@ def install(
     shutil.copytree(root, staging)
 
     lock = _load_lock()
-    previous = lock.get(manifest.name, {}).get("files")
+    installed = lock.get(manifest.name, {})
+    previous_version = installed.get("version")
+    previous = installed.get("files")
     current = _files(staging)
-    if previous and previous != current and not force:
-        # Reinstalling a version whose contents changed: that is exactly the
-        # post-review tamper this system exists to catch.
+    if previous and previous != current and not force and previous_version == manifest.version:
+        # SAME version, different bytes: that is the post-review tamper this
+        # system exists to catch. A bumped version is a normal upgrade and must
+        # not be blocked -- the old check compared contents only, so every
+        # upgrade was refused with advice to "bump the version" the caller had
+        # already bumped.
         raise PluginError(
             f"{manifest.name} {manifest.version} is already installed with different "
             f"contents. Bump the version, or remove it first (or use --force while "
             f"developing it locally)."
         )
+
+    # An upgrade replaces the old version directory rather than leaving both
+    # behind: two copies of one plugin name would be loaded together.
+    for stale in plugins_dir().glob(f"{manifest.name}-*"):
+        if stale.is_dir() and stale != target:
+            shutil.rmtree(stale, ignore_errors=True)
 
     if target.exists():
         shutil.rmtree(target)

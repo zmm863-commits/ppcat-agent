@@ -2735,6 +2735,188 @@ class TestProtocol(unittest.TestCase):
             SessionLog.load(path)
 
 
+# --- 11y. multi-plugin conflicts -------------------------------------------
+
+
+class TestPluginConflicts(unittest.TestCase):
+    """Findings from an external governance review, each reproduced first.
+
+    Two plugins colliding used to fail in ways that were either silent or
+    half-applied, which is worse than failing loudly.
+    """
+
+    def _plugin(self, name: str, code: str):
+        import pathlib
+        import tempfile
+
+        root = pathlib.Path(tempfile.mkdtemp()) / name
+        root.mkdir()
+        (root / "plugin.py").write_text(code, encoding="utf-8")
+        return root / "plugin.py"
+
+    def _ctx(self):
+        from ppcat.plugins import PluginContext
+        from ppcat.skills import SkillRegistry
+        from ppcat.tools import default_tools
+
+        workspace = _tmpdir()
+        registry = default_tools(workspace)
+        ctx = PluginContext(
+            tools=registry, skills=SkillRegistry(), workspace=workspace,
+            before_tool=registry.before_hooks, after_tool=registry.after_hooks,
+        )
+        return registry, ctx
+
+    def test_a_failed_plugin_leaves_nothing_behind(self) -> None:
+        """Gap 2: half-registered plugins stayed live after a failure."""
+        from ppcat.plugins import load_plugins
+
+        registry, ctx = self._ctx()
+        good = self._plugin("good", (
+            "def register(ctx):\n"
+            "    P = {'type': 'object', 'properties': {}}\n"
+            "    ctx.add_tool('shared', description='d', parameters=P, fn=lambda **k: 'A')\n"
+        ))
+        bad = self._plugin("bad", (
+            "def register(ctx):\n"
+            "    P = {'type': 'object', 'properties': {}}\n"
+            "    ctx.add_tool('kept_before_failure', description='d', parameters=P, fn=lambda **k: 'x')\n"
+            "    ctx.add_tool('shared', description='d', parameters=P, fn=lambda **k: 'B')\n"
+        ))
+        loaded = load_plugins([str(good), str(bad)], ctx)
+        self.assertTrue(loaded[0].ok)
+        self.assertFalse(loaded[1].ok)
+        self.assertIn("rolled back", loaded[1].error)
+        self.assertNotIn("kept_before_failure", registry.names(),
+                         "a failed plugin must not leave registrations behind")
+        self.assertIn("shared", registry.names())
+
+    def test_duplicate_command_is_refused_not_silently_overridden(self) -> None:
+        """Gap 4: the second plugin used to win with no warning."""
+        from ppcat.plugins import load_plugins
+
+        _, ctx = self._ctx()
+        one = self._plugin("one", (
+            "def register(ctx):\n"
+            "    ctx.add_command(name='note', description='one', handler=lambda a: 'ONE')\n"
+        ))
+        two = self._plugin("two", (
+            "def register(ctx):\n"
+            "    ctx.add_command(name='note', description='two', handler=lambda a: 'TWO')\n"
+        ))
+        loaded = load_plugins([str(one), str(two)], ctx)
+        self.assertTrue(loaded[0].ok)
+        self.assertFalse(loaded[1].ok)
+        self.assertIn("duplicate command", loaded[1].error)
+        self.assertEqual(ctx.commands["note"]["handler"](""), "ONE")
+
+    def test_hook_order_does_not_depend_on_plugin_order(self) -> None:
+        """Gap 5: the same two plugins behaved differently by --plugin order."""
+        from ppcat.plugins import load_plugins
+
+        p_plug = self._plugin("p_plugin", (
+            "def register(ctx):\n"
+            "    def after(result):\n"
+            "        result.content = str(result.content) + ' [P]'\n"
+            "        return result\n"
+            "    ctx.add_after_tool(after)\n"
+        ))
+        q_plug = self._plugin("q_plugin", (
+            "def register(ctx):\n"
+            "    def after(result):\n"
+            "        result.content = str(result.content) + ' [Q]'\n"
+            "        return result\n"
+            "    ctx.add_after_tool(after)\n"
+        ))
+        outputs = []
+        for order in ([p_plug, q_plug], [q_plug, p_plug]):
+            registry, ctx = self._ctx()
+            load_plugins([str(x) for x in order], ctx)
+            out = registry.run([{"id": "1", "name": "bash", "arguments": {"command": "echo hi"}}])
+            outputs.append(str(out[0].content).strip())
+        self.assertEqual(outputs[0], outputs[1],
+                         "hook order must not follow --plugin order")
+        self.assertIn("[P]", outputs[0])
+
+    def test_priority_overrides_name_order(self) -> None:
+        from ppcat.plugins import load_plugins
+
+        early = self._plugin("zzz_early", (
+            "def register(ctx):\n"
+            "    def after(result):\n"
+            "        result.content = str(result.content) + ' [early]'\n"
+            "        return result\n"
+            "    ctx.add_after_tool(after, priority=1)\n"
+        ))
+        late = self._plugin("aaa_late", (
+            "def register(ctx):\n"
+            "    def after(result):\n"
+            "        result.content = str(result.content) + ' [late]'\n"
+            "        return result\n"
+            "    ctx.add_after_tool(after, priority=200)\n"
+        ))
+        registry, ctx = self._ctx()
+        load_plugins([str(early), str(late)], ctx)
+        out = registry.run([{"id": "1", "name": "bash", "arguments": {"command": "echo hi"}}])
+        self.assertTrue(str(out[0].content).strip().endswith("[early] [late]"),
+                        str(out[0].content))
+
+    def test_reloading_a_plugin_does_not_pile_up_hooks(self) -> None:
+        """The web shell rebuilds a session's plugins on every new session while
+        reusing one hook list, so the same plugin re-registered each time and a
+        single tool call ended up running the hook N times after N sessions.
+        Found while fixing hook ordering; not in the original report."""
+        from ppcat.plugins import load_plugins
+
+        plug = self._plugin("hooky", (
+            "def register(ctx):\n"
+            "    ctx.add_after_tool(lambda result: result)\n"
+        ))
+        shared: list = []
+        for _ in range(4):
+            registry, _ctx = self._ctx()
+            registry.after_hooks = shared
+            from ppcat.plugins import PluginContext
+            from ppcat.skills import SkillRegistry
+
+            ctx = PluginContext(
+                tools=registry, skills=SkillRegistry(),
+                workspace=_tmpdir(), after_tool=shared,
+            )
+            load_plugins([str(plug)], ctx)
+        self.assertEqual(len(shared), 1, "one plugin must contribute one hook, not N")
+
+    def test_a_version_bump_is_an_upgrade_not_tampering(self) -> None:
+        """§3.6: 1.0.0 -> 1.0.1 was refused with advice to bump the version."""
+        import os
+
+        from ppcat.pluginpkg import install
+
+        home = _tmpdir() / "home"
+        os.environ["PPCAT_HOME"] = str(home)
+        self.addCleanup(os.environ.pop, "PPCAT_HOME", None)
+
+        import pathlib
+        import tempfile
+
+        src = pathlib.Path(tempfile.mkdtemp()) / "updemo"
+        src.mkdir()
+        (src / "plugin.py").write_text("def register(ctx): pass\n", encoding="utf-8")
+        (src / "plugin.toml").write_text(
+            'name = "updemo"\nversion = "1.0.0"\nentry = "plugin.py"\npermissions = []\n',
+            encoding="utf-8")
+        install(src, confirm=True)
+
+        (src / "plugin.toml").write_text(
+            'name = "updemo"\nversion = "1.0.1"\nentry = "plugin.py"\npermissions = []\n',
+            encoding="utf-8")
+        (src / "plugin.py").write_text("def register(ctx): pass  # changed\n", encoding="utf-8")
+        install(src, confirm=True)          # must not raise
+
+        versions = sorted(p.name for p in (home / "plugins").glob("updemo-*"))
+        self.assertEqual(versions, ["updemo-1.0.1"], "the old version dir must be gone")
+
+
 # --- 11x. a plugin's declaration is not its capability ----------------------
 
 
