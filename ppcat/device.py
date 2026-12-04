@@ -81,6 +81,8 @@ class Backend:
 # camera and TTS binaries, Raspberry Pi OS renamed the camera tool in Bookworm,
 # and a plain Linux box may have neither.
 CAMERA_CANDIDATES = (
+    # Termux 的相机没有分辨率参数，拍出来就是全分辨率（实测 2.4 MB 一张）。
+    # 这会让每次触发都上传几 MB，所以提示里明说，见 Termux 分支的 notes。
     ("termux-camera-photo", "termux-camera-photo -c 0 {out}"),
     ("rpicam-still", "rpicam-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
     ("libcamera-still", "libcamera-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
@@ -144,6 +146,11 @@ def detect_backends(
             )
         backend.notes.append("手机后台会被系统杀掉：先跑 termux-wake-lock，或者用 tmux 挂着")
         backend.notes.append("相机要存储权限：termux-setup-storage")
+        if backend.camera.startswith("termux-camera-photo"):
+            backend.notes.append(
+                "手机相机拍的是全分辨率（实测 2.4 MB/张），每次触发都要上传；"
+                "想快就用 pkg install ffmpeg 再缩到 640 宽"
+            )
     elif platform == "raspberry-pi":
         backend.notes.append("老系统用 libcamera-still，Bookworm 之后改名 rpicam-still")
         backend.notes.append("舵机没有通用命令，按你的接线写一个脚本，再用 --servo 指过去")
