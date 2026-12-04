@@ -31,8 +31,10 @@ Three decisions worth stating:
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +56,105 @@ DEVICE_PERSONA = (
     "不要描述画面，不要解释你在做什么，只说真正需要说出口的那一句。"
     "说的时候简短、自然，像一个人在房间里随口说的话。"
 )
+
+
+@dataclass
+class Backend:
+    """What this machine can actually do, and what to type if it cannot."""
+
+    platform: str
+    camera: str = ""
+    speak: str = ""
+    servo: str = ""
+    notes: list[str] = field(default_factory=list)
+
+    def describe(self) -> str:
+        lines = [f"[device] 平台 {self.platform}"]
+        lines.append(f"[device] 相机 {'模拟（没找到可用的拍照命令）' if not self.camera else self.camera}")
+        lines.append(f"[device] 说话 {'只写日志（没找到 TTS）' if not self.speak else self.speak}")
+        lines.append(f"[device] 转头 {'模拟' if not self.servo else self.servo}")
+        lines += [f"[device] 提示 {note}" for note in self.notes]
+        return "\n".join(lines)
+
+
+# Ordered by specificity: the first one present wins. Termux bundles its own
+# camera and TTS binaries, Raspberry Pi OS renamed the camera tool in Bookworm,
+# and a plain Linux box may have neither.
+CAMERA_CANDIDATES = (
+    ("termux-camera-photo", "termux-camera-photo -c 0 {out}"),
+    ("rpicam-still", "rpicam-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
+    ("libcamera-still", "libcamera-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
+    ("imagesnap", "imagesnap -q {out}"),
+    ("fswebcam", "fswebcam -q --no-banner -r 640x480 {out}"),
+)
+SPEAK_CANDIDATES = (
+    ("termux-tts-speak", "termux-tts-speak {text}"),
+    ("espeak-ng", "espeak-ng {text}"),
+    ("espeak", "espeak {text}"),
+    ("say", "say {text}"),
+)
+
+
+def detect_platform(env: dict[str, str] | None = None) -> str:
+    env = env if env is not None else os.environ
+    prefix = env.get("PREFIX", "")
+    if "com.termux" in prefix or Path("/data/data/com.termux").is_dir():
+        return "termux"
+    if Path("/etc/rpi-issue").is_file() or Path("/proc/device-tree/model").is_file():
+        try:
+            model = Path("/proc/device-tree/model").read_text(errors="replace")
+            if "Raspberry Pi" in model:
+                return "raspberry-pi"
+        except OSError:
+            pass
+        return "raspberry-pi"
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return sys.platform
+
+
+def detect_backends(
+    which: Callable[[str], str | None] | None = None, env: dict[str, str] | None = None
+) -> Backend:
+    """Pick the first available camera / speaker for this machine.
+
+    `which` is injectable so the detection itself is testable without any of
+    these binaries being installed.
+    """
+    find = which or shutil.which
+    platform = detect_platform(env)
+    backend = Backend(platform=platform)
+
+    for name, command in CAMERA_CANDIDATES:
+        if find(name):
+            backend.camera = command
+            break
+    for name, command in SPEAK_CANDIDATES:
+        if find(name):
+            backend.speak = command
+            break
+
+    if platform == "termux":
+        if not backend.camera or not backend.speak:
+            backend.notes.append(
+                "Termux 要先装 Termux:API 这个 App，再 pkg install termux-api，"
+                "否则 termux-camera-photo / termux-tts-speak 不存在"
+            )
+        backend.notes.append("手机后台会被系统杀掉：先跑 termux-wake-lock，或者用 tmux 挂着")
+        backend.notes.append("相机要存储权限：termux-setup-storage")
+    elif platform == "raspberry-pi":
+        backend.notes.append("老系统用 libcamera-still，Bookworm 之后改名 rpicam-still")
+        backend.notes.append("舵机没有通用命令，按你的接线写一个脚本，再用 --servo 指过去")
+    elif platform == "macos":
+        backend.notes.append("第一次用相机会弹权限，允许终端访问摄像头")
+    else:
+        backend.notes.append("没有相机就是模拟模式：一样能跑，只是画面是生成的纯色图")
+
+    if not backend.servo:
+        backend.notes.append("转头默认模拟；接舵机时用 --servo '你的脚本 {angle}'")
+    return backend
 
 
 @dataclass

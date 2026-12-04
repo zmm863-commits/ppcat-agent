@@ -701,6 +701,28 @@ def cmd_device(args: argparse.Namespace) -> int:
 
     workspace = Path(args.workspace).resolve()
     skills = _load_skills(args)
+
+    # Nothing configured? Ask the machine what it can do. A user with an old
+    # phone should not have to know that the binary is called
+    # termux-camera-photo before the thing says anything.
+    if not (args.camera and args.speak):
+        backend = dev.detect_backends()
+        print(backend.describe(), file=sys.stderr)
+        args.camera = args.camera or backend.camera
+        args.speak = args.speak or backend.speak
+        args.servo = args.servo or backend.servo
+
+    # The action layer is a plugin, and plugins read the environment. Passing
+    # --speak without exporting it meant the model's speak tool still used the
+    # simulated path: two ways to configure one thing, and only one of them
+    # was connected.
+    if args.speak:
+        os.environ["PPCAT_SPEAK_CMD"] = args.speak
+    if args.servo:
+        os.environ["PPCAT_SERVO_CMD"] = args.servo
+    if args.camera:
+        os.environ["PPCAT_CAMERA_CMD"] = args.camera
+
     config = dev.DeviceConfig(
         workspace=workspace,
         frames_dir=data_dir(workspace) / "frames",

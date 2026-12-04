@@ -127,6 +127,8 @@ ppcat device --unit > /tmp/ppcat-device.service    # 生成 systemd unit，开�
 ```
 
 相机、扬声器、舵机都是**命令**（用 `{out}` / `{text}` / `{angle}` 占位），不是驱动。
+买什么、怎么接线见 [docs/机器人-物料清单.md](docs/机器人-物料清单.md)，
+舵机固件在 [examples/robot-esp32/](examples/robot-esp32/)。
 安卓（Termux）、树莓派、笔记本各用各的工具，不用为哪个平台写绑定。
 
 画面变化时把图交给模型，模型决定说一句、转个头、还是什么都不做——
