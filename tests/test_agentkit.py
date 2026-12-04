@@ -5110,5 +5110,66 @@ class TestPython39Compatibility(unittest.TestCase):
         self.assertEqual(offenders, [], "这些文件没有 future annotations 却用了 X | Y")
 
 
+class TestTermuxRobot(unittest.TestCase):
+    """手机版：Termux 上的相机/喇叭/舵机，以及它和树莓派不同的三个地方。"""
+
+    def test_termux_is_detected_from_the_prefix(self) -> None:
+        from ppcat.device import detect_platform
+
+        self.assertEqual(
+            detect_platform({"PREFIX": "/data/data/com.termux/files/usr"}), "termux"
+        )
+
+    def test_termux_commands_win_over_generic_ones(self) -> None:
+        from ppcat.device import detect_backends
+
+        available = {"termux-camera-photo", "termux-tts-speak", "fswebcam", "espeak"}
+
+        def find(name):
+            return "/data/data/com.termux/files/usr/bin/" + name if name in available else None
+
+        backend = detect_backends(
+            which=find, env={"PREFIX": "/data/data/com.termux/files/usr"}
+        )
+        self.assertEqual(backend.camera, "termux-camera-photo -c 0 {out}")
+        self.assertEqual(backend.speak, "termux-tts-speak {text}")
+
+    def test_missing_termux_api_is_explained_not_hidden(self) -> None:
+        """没有 Termux:API 时，(1) 不会假装有相机，(2) 提示里说清要装 App。"""
+        from ppcat.device import detect_backends
+
+        backend = detect_backends(
+            which=lambda name: None, env={"PREFIX": "/data/data/com.termux/files/usr"}
+        )
+        self.assertEqual(backend.camera, "")
+        self.assertTrue(any("Termux:API" in note for note in backend.notes))
+        self.assertTrue(any("termux-wake-lock" in note for note in backend.notes))
+
+    def test_servo_angle_is_mapped_from_camera_space_to_servo_space(self) -> None:
+        """摄像头正前方是 0，舵机的中位是 90：差一个 90 度的偏移。"""
+        import importlib.util
+
+        path = Path(__file__).resolve().parents[1] / "scripts" / "servo-tcp.py"
+        spec = importlib.util.spec_from_file_location("ppcat_test_servo", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.to_servo(-90), 0)
+        self.assertEqual(module.to_servo(0), 90)
+        self.assertEqual(module.to_servo(90), 180)
+        self.assertEqual(module.to_servo(-400), 0, "越界要夹住，不能把舵机顶到极限")
+        self.assertEqual(module.to_servo(400), 180)
+
+    def test_an_unreachable_servo_does_not_fail_the_turn(self) -> None:
+        """舵机没连上是常态，脚本必须报一句然后正常退出。"""
+        import importlib.util
+
+        path = Path(__file__).resolve().parents[1] / "scripts" / "servo-tcp.py"
+        spec = importlib.util.spec_from_file_location("ppcat_test_servo2", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        code = module.main(["30", "--host", "127.0.0.1", "--port", "9"])
+        self.assertEqual(code, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

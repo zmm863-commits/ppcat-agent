@@ -1,0 +1,125 @@
+# 手机版：把一部旧安卓手机做成桌面机器人
+
+> 目标：手机会看、会说；加一个云台就会转头。总花费约 60-90 元（只买云台和单片机）。
+> 电脑/树莓派请看 [robot-bom.md](robot-bom.md)。
+
+## 一、手机这边要装什么
+
+| 装什么 | 从哪装 | 为什么 |
+|---|---|---|
+| **Termux** | F-Droid（不要用应用商店的老版本） | 提供 Linux 环境和 Python |
+| **Termux:API** | 同上，和 Termux 同一个来源 | 提供 `termux-camera-photo`、`termux-tts-speak`、`termux-wake-lock` |
+| Python | `pkg install python` | 3.9 以上 |
+
+**Termux:API 是一个独立 App，不是 Python 包。** 只装 `pkg install termux-api`（命令行包）
+而没有那个 App，`termux-camera-photo` 会报 "command not found" 之外的错。
+两个都要装，这是第一个坑。
+
+```bash
+pkg install python termux-api
+termux-setup-storage        # 弹窗点允许，相机写文件要用
+termux-wake-lock            # 防止息屏被杀
+```
+
+## 二、拉代码
+
+```bash
+pkg install git
+git clone https://github.com/zmm863-commits/ppcat-agent
+cd ppcat-agent
+sh scripts/termux-setup.sh          # 只检查，不装东西
+sh scripts/termux-setup.sh --install # 让它顺手装
+```
+
+脚本会逐项告诉你：Python 版本够不够、Termux:API 在不在、存储权限有没有、
+唤醒锁能不能用，最后打印你该跑的那条命令。
+
+## 三、跑起来
+
+先不接任何硬件，确认链路：
+
+```bash
+python3 -m ppcat.cli device --interval 2 --cooldown 0 --turns 2
+```
+
+相机和喇叭都有了之后：
+
+```bash
+termux-wake-lock
+python3 -m ppcat.cli device \
+  --camera 'termux-camera-photo -c 0 {out}' \
+  --speak  'termux-tts-speak {text}' \
+  --interval 10 --cooldown 45
+```
+
+`--camera` / `--speak` 不传也行，`ppcat device` 会自己探测。
+
+## 四、要转头：只能走 WiFi
+
+**这是手机版最重要的一条。**
+
+非 root 的 Termux **打不开 `/dev/ttyUSB0`**（SELinux 权限），所以"OTG 接串口控制舵机"
+在安卓上走不通。网上很多教程是 root 机或者用了特殊 App 才能用。
+
+可行方案：ESP32 开一个 TCP 服务，手机 socket 发一行角度。
+
+```
+手机 (Termux)  --WiFi-->  ESP32 (TCP 3333)  --PWM-->  两个舵机
+```
+
+1. 烧 `examples/robot-esp32/servo-wifi.ino`，改开头的 WiFi 名和密码
+2. 串口监视器会打印 ESP32 拿到的 IP
+3. 手机端验证：
+
+```bash
+python3 scripts/servo-tcp.py 30 --host 192.168.1.50
+```
+
+4. 接给 ppcat：
+
+```bash
+ppcat device --servo "python3 scripts/servo-tcp.py {angle} --host 192.168.1.50"
+```
+
+`{angle}` 是 -90..90（摄像头正前方是 0），脚本会加 90 映射成舵机的 0..180。
+
+舵机没连上时脚本只打印一句、退出码 0——头没转过去是小事，进程退出是大事。
+
+## 五、手机版的三个真相
+
+**1. 息屏后相机可能不可用。** 看机型：有的系统允许后台调用 Camera2，有的直接拒绝。
+两个办法：
+
+- 设置里开「充电时屏幕常亮」，把亮度调到最低
+- 接受它只在亮屏时看（当个"白天的小机器人"）
+
+**2. 发烫是正常的。** 相机 + 常驻 Python 进程，一小时就温热，两三个小时会烫。
+配个手机散热背夹（二三十块），或者每跑两小时歇一会儿。电池长期满电高温会鼓包，
+夏天尤其要注意。
+
+**3. 会被系统杀掉。** `termux-wake-lock` 只是申请 CPU 唤醒锁，还要在系统设置里
+给 Termux 关掉「电池优化」，否则熄屏一段时间照样被清掉。被杀了就重跑。
+
+## 六、故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `termux-camera-photo: not found` | 没装 Termux:API App | 去 F-Droid 装那个 App，再 `pkg install termux-api` |
+| 拍出来的图是黑的 | 相机被别的 App 占用，或权限被拒 | 关掉其他相机 App；在系统设置里给 Termux 相机权限 |
+| 说话没声音 | `termux-tts-speak` 没装/系统 TTS 引擎缺失 | 系统设置里装一个中文 TTS 引擎 |
+| 跑一会儿就没反应了 | 被系统杀后台 | `termux-wake-lock` + 关电池优化 |
+| `ppcat: command not found` | 没有装，或用的是 `python3 -m ppcat.cli` | 用完整命令 |
+| 舵机不动 | IP 变了、ESP32 没通电、不在同一个 WiFi | `python3 scripts/servo-tcp.py 30 --host <IP>` 单独试 |
+| 手机重启后要重来 | 唤醒锁和进程都不在了 | 把启动命令写进 `~/.bashrc`，或装 Termux:Boot（同样来自 F-Droid） |
+
+## 七、和树莓派版的差别
+
+| | 手机版 | 树莓派版 |
+|---|---|---|
+| 摄像头/喇叭/屏幕 | 自带 | 都要买 |
+| 常开 | 会烫、会被杀 | 1-2 W，常温 |
+| 舵机 | 只能 WiFi | 可以 USB 串口 |
+| 成本 | 60-90 元 | 350-450 元 |
+| 适合 | 先验证 | 长期摆着 |
+
+先用手机版确认"这东西有意思"，再决定要不要为"常开不烫"花那 400 块。

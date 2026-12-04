@@ -32,6 +32,9 @@
 
 手机端软件：Termux（F-Droid 装）+ `pkg install python termux-api` + 本仓库。
 
+**手机版完整步骤见 [robot-termux.md](robot-termux.md)**（装机、息屏、发烫、后台被杀、
+以及为什么手机上 OTG 接舵机走不通）。
+
 ## 树莓派版 BOM（约 350-450 元）
 
 | 件 | 淘宝搜 | 价格 | 注意 |

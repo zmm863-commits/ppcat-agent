@@ -128,7 +128,8 @@ ppcat device --unit > /tmp/ppcat-device.service    # 生成 systemd unit，开�
 
 相机、扬声器、舵机都是**命令**（用 `{out}` / `{text}` / `{angle}` 占位），不是驱动。
 买什么、怎么接线见 [docs/robot-bom.md](docs/robot-bom.md)，
-舵机固件在 [examples/robot-esp32/](examples/robot-esp32/)。
+手机版步骤见 [docs/robot-termux.md](docs/robot-termux.md)，
+舵机固件在 [examples/robot-esp32/](examples/robot-esp32/)（串口版 + WiFi 版）。
 安卓（Termux）、树莓派、笔记本各用各的工具，不用为哪个平台写绑定。
 
 画面变化时把图交给模型，模型决定说一句、转个头、还是什么都不做——
@@ -390,7 +391,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：261 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：266 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -447,7 +448,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          261 个测试
+tests/          266 个测试
 bench/          性能基准
 ```
 
