@@ -114,7 +114,7 @@ class Policy:
         allow: Sequence[str] = (),
         ask: Sequence[str] = (),
         dangerous: bool = False,
-        approver: Callable[[ToolCall, str], bool] | None = None,
+        approver: Callable[[ToolCall, str], bool | None] | None = None,
     ):
         self.deny = {_norm(n) for n in deny}
         self.allow = {_norm(n) for n in allow}
@@ -173,7 +173,18 @@ class Policy:
                     f"请先把要执行的内容告诉用户，让用户确认后再调用。",
                     needs_approval=True,
                 )
-            if not self.approver(call, f"调用 {name}"):
+            # Three answers, not two: True, False, and None for "there was
+            # nobody to ask". A closed tab is not a rejection, and reporting it
+            # as one puts a decision in the log that no human made.
+            decided = self.approver(call, f"调用 {name}")
+            if decided is None:
+                return self._record(
+                    call,
+                    f"工具 {name} 需要用户批准，但这一刻没有可用的批准通道（页面已断开或没有在看）。"
+                    f"请先把要执行的内容告诉用户，让用户确认后再调用。",
+                    needs_approval=True,
+                )
+            if not decided:
                 return self._record(call, f"用户拒绝了 {name} 的调用。", needs_approval=True)
 
         return Verdict.allow()

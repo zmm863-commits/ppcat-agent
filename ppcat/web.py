@@ -20,7 +20,9 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -115,6 +117,68 @@ def _inside(root: Path, rel: str) -> Path:
 
 def _loopback(host: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
+
+
+# How long an approval question waits for a human before it counts as "no".
+# Long enough to read the tool call, short enough that a closed tab cannot pin
+# a worker thread until the process exits.
+APPROVAL_TIMEOUT = 120.0
+
+
+class Approvals:
+    """Pending yes/no questions from a running agent to the browser.
+
+    The terminal has had an approver since the beginning (`[y/N]`). In the
+    browser there was none, so `--confirm-tool` silently degraded to "deny
+    everything": the policy was active, the gate never opened. This is the
+    missing channel.
+
+    Each question is bound to the session that asked it. A page must not be
+    able to approve a tool call belonging to another session.
+    """
+
+    def __init__(self, timeout: float = APPROVAL_TIMEOUT):
+        self.timeout = timeout
+        self._items: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def open(self, session_key: str, name: str, arguments: dict[str, Any], reason: str) -> str:
+        approval_id = secrets.token_urlsafe(9)
+        with self._lock:
+            self._items[approval_id] = {
+                "session": session_key,
+                "name": name,
+                "arguments": arguments,
+                "reason": reason,
+                "event": threading.Event(),
+                "allow": None,
+            }
+        return approval_id
+
+    def resolve(self, approval_id: str, session_key: str, allow: bool) -> bool:
+        """Record an answer. Returns False for unknown ids or wrong sessions."""
+        with self._lock:
+            item = self._items.get(approval_id)
+            if item is None or item["session"] != session_key:
+                return False
+            item["allow"] = bool(allow)
+            item["event"].set()
+        return True
+
+    def wait(self, approval_id: str, timeout: float | None = None) -> bool:
+        """Block until answered or timed out. Timeout is a refusal."""
+        with self._lock:
+            item = self._items.get(approval_id)
+        if item is None:
+            return False
+        answered = item["event"].wait(timeout if timeout is not None else self.timeout)
+        with self._lock:
+            self._items.pop(approval_id, None)
+        return bool(answered and item["allow"])
+
+    def pending(self) -> int:
+        with self._lock:
+            return len(self._items)
 
 
 def _as_list(value: Any) -> list[str]:
@@ -290,6 +354,10 @@ class Hub:
         config_path: Path | None = None,
     ):
         self.token = token
+        # Approval questions to the browser, and the SSE sink of whichever turn
+        # is currently streaming for a session (empty when nobody is watching).
+        self.approvals = Approvals()
+        self.sse_senders: dict[str, Any] = {}
         self.model_label = model_label
         self.workspaces = [Path(w).resolve() for w in workspaces] or [Path.cwd()]
         self.skills = skills or SkillRegistry()
@@ -439,12 +507,44 @@ class Hub:
             self.persona_suffixes = list(ctx.persona_suffixes)
         self._bound_ws = index
 
-    def _tools_for(self, ws: Path, index: int = 0):
+    def _browser_approver(self, session_key: str):
+        """Ask the page; refuse when nobody is listening.
+
+        Refusing the unordered case keeps the old behaviour honest: no channel
+        means no approval, never a silent yes.
+        """
+
+        def approve(call, reason: str) -> bool | None:
+            emit = self.sse_senders.get(session_key)
+            if emit is None:
+                return None          # nobody to ask, which is not a refusal
+            approval_id = self.approvals.open(session_key, call.name, dict(call.arguments), reason)
+            try:
+                emit(
+                    "approval",
+                    {
+                        "id": approval_id,
+                        "tool": call.name,
+                        "arguments": call.arguments,
+                        "reason": reason,
+                        "timeout_s": int(self.approvals.timeout),
+                    },
+                )
+                return self.approvals.wait(approval_id)
+            except Exception:  # noqa: BLE001 - a broken socket is not an answer
+                self.approvals.resolve(approval_id, session_key, False)
+                return None
+
+        return approve
+
+    def _tools_for(self, ws: Path, index: int = 0, session_key: str = ""):
         tools = default_tools(ws)
         policy = policy_from_settings(self.settings)
         if policy.active:
             tools.policy = policy
             tools.on_block = self._on_block
+            if policy.ask and session_key:
+                policy.approver = self._browser_approver(session_key)
         tools.before_hooks = self.before_hooks
         tools.after_hooks = self.after_hooks
         keep: list[str] = []
@@ -498,7 +598,7 @@ class Hub:
         self.sessions[key] = {
             "log": log,
             "root": self.session_root(ws, session_id),
-            "tools": self._tools_for(self.session_root(ws, session_id), index),
+            "tools": self._tools_for(self.session_root(ws, session_id), index, key),
             "cancel": CancelToken(),
             "workspace": ws,
             "id": session_id,
@@ -518,7 +618,7 @@ class Hub:
             self.sessions[key] = {
                 "log": SessionLog.load(path),
                 "root": self.session_root(ws, session_id),
-                "tools": self._tools_for(self.session_root(ws, session_id), index),
+                "tools": self._tools_for(self.session_root(ws, session_id), index, key),
                 "cancel": CancelToken(),
                 "workspace": ws,
                 "id": session_id,
@@ -1208,6 +1308,14 @@ def make_handler(hub: Hub):
             if parsed.path == "/api/turn":
                 self._turn()
                 return
+            if parsed.path == "/api/approve":
+                body = self._read_json()
+                key = f"{int(body.get('ws') or 0)}::{str(body.get('id') or '')}"
+                ok = hub.approvals.resolve(
+                    str(body.get("approval") or ""), key, bool(body.get("allow"))
+                )
+                self._json(200 if ok else 404, {"ok": ok})
+                return
             if parsed.path == "/api/cancel":
                 session_id = str(self._read_json().get("id") or "")
                 session = hub.sessions.get(session_id)
@@ -1258,6 +1366,10 @@ def make_handler(hub: Hub):
 
             agent, cancel, log = hub.agent(session_id)
             agent.on_event = emit
+            # Register the sink so the approval gate can reach this stream.
+            # Without it an approver has nowhere to ask, and "no channel" must
+            # keep meaning "refused", not "allowed".
+            hub.sse_senders[session_id] = emit
             try:
                 result = agent.run(message)
                 emit(
@@ -1274,6 +1386,10 @@ def make_handler(hub: Hub):
                 )
             except Exception as exc:  # noqa: BLE001 - report, never crash the shell
                 emit("error", {"message": f"{type(exc).__name__}: {exc}", "cancelled": cancel.is_set()})
+            finally:
+                # The approval channel dies with the stream: a page that is
+                # gone must not be able to answer a question later.
+                hub.sse_senders.pop(session_id, None)
 
     return Handler
 

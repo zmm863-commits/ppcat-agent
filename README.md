@@ -15,10 +15,12 @@
 | 已经有 | 还没有（等你来加） |
 |---|---|
 | 读写文件、执行命令 | 联网搜索 |
-| 会话记录，能回放到任意一步 | 多 agent 协作 |
-| Web 界面（浏览器里用） | 插件市场 |
+| 会话记录，能回放到任意一步，也能导出成一页 HTML 复盘 | 多 agent 协作 |
+| Web 界面（浏览器里用），审批在浏览器里点 | 插件市场 |
 | 插件系统（加工具/命令/界面） | 消息图表渲染 |
-| 审批门（危险操作要确认） | 更多模型适配 |
+| 审批门（危险操作要确认），终端和浏览器都能用 | 更多模型适配 |
+| 关键词检索（示例插件：几千个文件里找东西） | 向量检索 |
+| 改完一条命令提交（`ppcat commit`） | 发布到 PyPI |
 
 它不做全能助手。它做的是一件事：**让你有一个读得完、改得动、改完能传回来的底座。**
 
@@ -81,7 +83,7 @@ ppcat run "做一个插件，把文本转成大写"
 ppcat run "..." --deny-tool bash        # 这个工具彻底不许用
 ppcat run "..." --block-dangerous       # 拦常见删除/格式化拼写（rm -rf、rd /s、Remove-Item -r …）
 ppcat run "..." --trust-config          # 允许上级目录的配置执行 check / env_file / skills
-ppcat run "..." --confirm-tool edit     # 用之前问一声
+ppcat run "..." --confirm-tool edit     # 用之前问一声（终端里是 [y/N]，浏览器里是弹窗）
 ```
 
 **给 agent 改代码时，建议再加两个开关**：
@@ -94,6 +96,18 @@ ppcat run "..." --block-dangerous --require-changes
 后者在"本轮一个文件都没改"时直接判失败。详见 [docs/governance.md](docs/governance.md)、多人协作时的冲突治理见 [docs/collaboration.md](docs/collaboration.md)，不能从代码读出的决定记在 [docs/decisions/](docs/decisions/)。
 
 插件也可以注册拦截规则。**策略在前，插件在后**——插件只能比策略更严，不能更松。
+
+### 6.5 改完能传回来
+
+```bash
+ppcat commit                    # 自动生成提交信息，只提交已跟踪文件
+ppcat commit --all              # 连新文件一起
+ppcat commit --dry              # 只预览，不动仓库
+ppcat replay 会话.jsonl --html 复盘.html   # 这一轮花了多少、调了什么，一页看完
+```
+
+`commit` 不会 push——推不推是人决定的事。`replay --html` 生成的是单文件、
+零依赖、能直接发给别人看的页面。
 
 ### 7. 协议是独立的，别人可以用任何语言实现
 
@@ -358,7 +372,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：225 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：243 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -415,7 +429,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          225 个测试
+tests/          243 个测试
 bench/          性能基准
 ```
 

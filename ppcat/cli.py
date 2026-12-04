@@ -186,6 +186,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     replay = sub.add_parser("replay", help="render a session log")
     replay.add_argument("log")
+    replay.add_argument(
+        "--html",
+        metavar="FILE",
+        default=None,
+        help=(
+            "也写一份单文件 HTML 复盘：每步 token、每次工具调用耗时、压缩与重试。"
+            "纯标准库生成，可以直接发给人看。"
+        ),
+    )
+
+    commit = sub.add_parser(
+        "commit",
+        help="把这次改动提交掉：自动生成提交信息，只提交已跟踪文件",
+    )
+    commit.add_argument("-m", "--message", default=None, help="手工指定提交信息")
+    commit.add_argument("--all", action="store_true", help="连未跟踪文件一起加入")
+    commit.add_argument("--dry", action="store_true", help="只打印将要提交的内容，不真的提交")
+    common(commit)          # --workspace 等公共参数，别再定义一遍
 
     tools_cmd = sub.add_parser("tools", help="list registered tools")
     tools_cmd.add_argument("--workspace", default=".", help="tool sandbox root")
@@ -590,6 +608,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def cmd_replay(args: argparse.Namespace) -> int:
     path = Path(args.log)
     events = read_events(path)
+    if getattr(args, "html", None):
+        from .replayhtml import render_html
+
+        target = Path(args.html)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(render_html(path), encoding="utf-8")
+        print(f"[replay] HTML 已写出：{target}（{target.stat().st_size} 字节）", file=sys.stderr)
     print(render(events))
     print(f"\n[{len(events)} events from {path}]", file=sys.stderr)
     end = None
@@ -603,6 +628,51 @@ def cmd_replay(args: argparse.Namespace) -> int:
             f"in={end.get('prompt_tokens')} out={end.get('completion_tokens')}",
             file=sys.stderr,
         )
+    return 0
+
+
+def cmd_commit(args: argparse.Namespace) -> int:
+    """Commit the working tree, writing the message from the diff.
+
+    A separate command instead of something the agent does for itself: the
+    decision "this is ready to be recorded" is the human's, and the message is
+    the only durable description of why the files changed.
+    """
+    from .gitcommit import commit, head_sha
+
+    root = Path(getattr(args, "workspace", ".") or ".")
+    provider = None
+    if not args.message:
+        settings = settings_from_args(args)
+        if settings.provider not in ("demo", "mock"):
+            provider = settings.build()
+
+    if args.dry:
+        code, message, changes = commit(root, args.message, args.all, dry=True)
+        if code != 0:
+            print(message, file=sys.stderr)
+            return code
+        if not changes.everything:
+            print("没有改动，不需要提交。")
+            return 0
+        print(f"[dry] {changes.describe()}")
+        if changes.untracked and not args.all:
+            skipped = "、".join(changes.untracked[:5])
+            print(f"[dry] 未跟踪文件不会进这次提交（加 --all 才加）：{skipped}")
+        print(f"[dry] 提交信息会是：\n{message}")
+        return 0
+
+    code, message, changes = commit(root, args.message, args.all, dry=False, provider=provider)
+    if code != 0:
+        print(f"[commit] {message}", file=sys.stderr)
+        return code
+    if not changes.everything:
+        print("没有改动，不需要提交。")
+        return 0
+
+    print(f"[commit] {head_sha(root)}  {changes.describe()}")
+    first = message.splitlines()[0] if message else ""
+    print(f"[commit] {first}")
     return 0
 
 
@@ -984,6 +1054,7 @@ def main(argv: list[str] | None = None) -> int:
         "run": cmd_run,
         "resume": cmd_resume,
         "replay": cmd_replay,
+        "commit": cmd_commit,
         "tools": cmd_tools,
         "skills": cmd_skills,
         "tool": cmd_tool,

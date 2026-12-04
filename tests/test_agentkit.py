@@ -4511,5 +4511,311 @@ class TestAudit5BoundedReads(unittest.TestCase):
         self.assertLess(len(out), 200 * 1024)
 
 
+# --- 21. 本轮新增的四个功能 -----------------------------------------------
+
+
+class TestReplayHtml(unittest.TestCase):
+    """`ppcat replay --html`: the log as a page somebody will actually read."""
+
+    def _session(self) -> Path:
+        from ppcat.events import ASSISTANT_MESSAGE, LOOP_END, TOOL_RESULT, USER_MESSAGE
+        from ppcat.log import SessionLog
+
+        path = _tmpdir() / "s.jsonl"
+        log = SessionLog.create(path, "sys", "agnes-2.5-flash")
+        log.append(USER_MESSAGE, {"text": "看看目录里有什么"}, durable=True)
+        log.append(
+            ASSISTANT_MESSAGE,
+            {
+                "text": "",
+                "tool_calls": [{"id": "c1", "name": "list_dir", "arguments": {"path": "."}}],
+                "usage": {"prompt_tokens": 1200, "completion_tokens": 40},
+            },
+            durable=True,
+        )
+        log.append(
+            TOOL_RESULT,
+            {"call_id": "c1", "name": "list_dir", "content": "a.txt\nb.txt", "duration_ms": 12},
+            durable=True,
+        )
+        log.append(
+            ASSISTANT_MESSAGE,
+            {"text": "两个文件：a.txt、b.txt", "usage": {"prompt_tokens": 1500, "completion_tokens": 20}},
+            durable=True,
+        )
+        log.append(LOOP_END, {"reason": "stop", "steps": 2}, durable=True)
+        log.close()
+        return path
+
+    def test_page_carries_the_numbers_from_the_log(self) -> None:
+        from ppcat.replayhtml import render_html
+
+        html = render_html(self._session())
+        self.assertIn("1,200", html)          # 第一步的 prompt token
+        self.assertIn("list_dir", html)
+        self.assertIn("看看目录里有什么", html)
+        self.assertIn("两个文件", html)
+
+    def test_the_page_escapes_whatever_the_model_wrote(self) -> None:
+        """The log holds model output, and model output can look like markup."""
+        from ppcat.events import ASSISTANT_MESSAGE
+        from ppcat.log import SessionLog
+        from ppcat.replayhtml import render_html
+
+        path = _tmpdir() / "evil.jsonl"
+        log = SessionLog.create(path, "sys", "m")
+        log.append(ASSISTANT_MESSAGE, {"text": "<script>alert('x')</script>"}, durable=True)
+        log.close()
+        html = render_html(path)
+        self.assertNotIn("<script>alert", html)
+        self.assertIn("&lt;script&gt;", html)
+
+    def test_cli_writes_the_file(self) -> None:
+        from ppcat.cli import main
+
+        path = self._session()
+        out = _tmpdir() / "view.html"
+        code = main(["replay", str(path), "--html", str(out)])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.is_file())
+        self.assertIn("会话复盘", out.read_text(encoding="utf-8"))
+
+
+class TestCommitCommand(unittest.TestCase):
+    """`ppcat commit`: stage what changed, write a message, commit."""
+
+    def _repo(self) -> Path:
+        import subprocess
+
+        root = _tmpdir() / "repo"
+        root.mkdir()
+        for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        (root / "a.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True, capture_output=True)
+        return root
+
+    def test_untracked_files_stay_out_unless_asked(self) -> None:
+        from ppcat.gitcommit import commit, inspect
+
+        root = self._repo()
+        (root / "a.txt").write_text("two\n", encoding="utf-8")
+        (root / "scratch.txt").write_text("tmp\n", encoding="utf-8")
+        changes = inspect(root)
+        self.assertEqual(changes.modified, ["a.txt"])
+        self.assertEqual(changes.untracked, ["scratch.txt"])
+        self.assertEqual(changes.pending(False), ["a.txt"])
+        self.assertIn("scratch.txt", changes.pending(True))
+
+        code, message, _ = commit(root, "改一行", include_untracked=False)
+        self.assertEqual(code, 0, message)
+        import subprocess
+
+        left = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True
+        ).stdout
+        self.assertIn("scratch.txt", left, "未跟踪文件不该被提交")
+
+    def test_the_message_falls_back_when_no_model_is_available(self) -> None:
+        from ppcat.gitcommit import commit, inspect
+
+        root = self._repo()
+        (root / "a.txt").write_text("three\n", encoding="utf-8")
+        message, source = __import__("ppcat.gitcommit", fromlist=["write_message"]).write_message(
+            inspect(root), provider=None
+        )
+        self.assertEqual(source, "fallback")
+        self.assertIn("a.txt", message)
+
+    def test_dry_run_changes_nothing(self) -> None:
+        from ppcat.gitcommit import commit
+
+        root = self._repo()
+        (root / "a.txt").write_text("four\n", encoding="utf-8")
+        code, message, changes = commit(root, "只预览", dry=True)
+        self.assertEqual(code, 0)
+        import subprocess
+
+        left = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True
+        ).stdout
+        self.assertIn("a.txt", left, "dry run 不能提交")
+
+    def test_not_a_repository_is_reported_not_raised(self) -> None:
+        from ppcat.gitcommit import inspect
+
+        changes = inspect(_tmpdir())
+        self.assertTrue(changes.problem)
+        self.assertIn("git", changes.problem)
+
+    def test_model_output_is_cleaned_of_generated_wrapping(self) -> None:
+        from ppcat.gitcommit import _clean
+
+        self.assertEqual(_clean('```\n修好解码顺序\n```'), "修好解码顺序")
+        self.assertEqual(_clean('提交信息：修好解码顺序'), "修好解码顺序")
+        self.assertEqual(_clean('"修好解码顺序"'), "修好解码顺序")
+
+
+class TestSearchPlugin(unittest.TestCase):
+    """The example plugin: keyword search over the workspace, BM25 ranked."""
+
+    def _workspace(self) -> Path:
+        root = _tmpdir()
+        (root / "docs").mkdir()
+        (root / "docs" / "a.md").write_text(
+            "会话日志是唯一真相。\n压缩、恢复、审计都建立在同一份记录上。\n", encoding="utf-8"
+        )
+        (root / "docs" / "b.md").write_text("今天天气不错。\n", encoding="utf-8")
+        (root / "code.py").write_text("def compress(x):\n    return x\n", encoding="utf-8")
+        return root
+
+    def _search(self, root: Path, **kwargs):
+        import importlib.util
+
+        path = Path(__file__).resolve().parents[1] / "examples" / "plugins" / "search" / "plugin.py"
+        spec = importlib.util.spec_from_file_location("ppcat_test_search", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.search_workspace(root, kwargs.pop("query"), **kwargs)
+
+    def test_finds_the_file_that_uses_the_word(self) -> None:
+        out = self._search(self._workspace(), query="压缩")
+        self.assertIn("a.md", out)
+        self.assertIn("相关度", out)
+        self.assertNotIn("b.md", out.split("命中")[0] if "命中" in out else "")
+
+    def test_latin_words_match_too(self) -> None:
+        out = self._search(self._workspace(), query="compress")
+        self.assertIn("code.py", out)
+
+    def test_a_query_with_nothing_in_it_says_so(self) -> None:
+        out = self._search(self._workspace(), query="完全不存在的词")
+        self.assertIn("没有找到", out)
+
+    def test_empty_query_is_an_error_not_a_crash(self) -> None:
+        out = self._search(self._workspace(), query="   ")
+        self.assertIn("ERROR", out)
+
+    def test_it_cannot_escape_the_workspace(self) -> None:
+        out = self._search(self._workspace(), query="压缩", start=Path("/etc"))
+        self.assertIn("只能检索工作区", out)
+
+
+class TestBrowserApproval(unittest.TestCase):
+    """`--confirm-tool` in the browser: the gate had no channel at all."""
+
+    def setUp(self) -> None:
+        import threading
+
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import serve
+
+        self.workspace = _tmpdir()
+        (self.workspace / "hello.txt").write_text("hi", encoding="utf-8")
+        self.server = serve(
+            workspace=self.workspace, host="127.0.0.1", port=0,
+            settings=ModelSettings(provider="demo", confirm_tools=["list_dir"]),
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _post(self, path: str, payload: dict):
+        import json as _json
+        import urllib.request
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=_json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", **_auth(self.server)},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return _json.loads(response.read())
+
+    def _turn(self, session: str, answer: bool | None) -> list[dict]:
+        """Run one turn, answering the approval question if one arrives."""
+        import json as _json
+        import threading
+        import urllib.request
+
+        frames: list[dict] = []
+
+        def run() -> None:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/turn",
+                data=_json.dumps({"id": session, "message": "看看目录"}).encode(),
+                headers={"Content-Type": "application/json", **_auth(self.server)},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:
+                for line in response:
+                    text = line.decode().strip()
+                    if not text.startswith("data:"):
+                        continue
+                    event = _json.loads(text[5:])
+                    frames.append(event)
+                    if event["kind"] == "approval" and answer is not None:
+                        self._post(
+                            "/api/approve",
+                            {
+                                "ws": 0,
+                                "id": session.split("::")[-1],
+                                "approval": event["data"]["id"],
+                                "allow": answer,
+                            },
+                        )
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join(timeout=60)
+        return frames
+
+    def test_allowing_runs_the_tool(self) -> None:
+        session = self._post("/api/sessions", {})["id"]
+        frames = self._turn(session, True)
+        kinds = [f["kind"] for f in frames]
+        self.assertIn("approval", kinds)
+        results = [f for f in frames if f["kind"] == "tool_result"]
+        self.assertTrue(results, "批准之后工具应该执行")
+        self.assertFalse(results[0]["data"]["is_error"])
+
+    def test_refusing_blocks_the_call(self) -> None:
+        session = self._post("/api/sessions", {})["id"]
+        frames = self._turn(session, False)
+        blocked = [f for f in frames if f["kind"] == "tool_result" and f["data"].get("is_error")]
+        self.assertTrue(blocked)
+        self.assertIn("BLOCKED", blocked[0]["data"]["content"])
+
+    def test_silence_times_out_into_a_refusal(self) -> None:
+        self.server.hub.approvals.timeout = 1.0
+        session = self._post("/api/sessions", {})["id"]
+        frames = self._turn(session, None)
+        self.assertIn("approval", [f["kind"] for f in frames])
+        blocked = [f for f in frames if f["kind"] == "tool_result" and f["data"].get("is_error")]
+        self.assertTrue(blocked, "没人回答就是拒绝")
+        self.assertEqual(self.server.hub.approvals.pending(), 0, "不能留下悬挂的审批")
+
+    def test_an_answer_from_another_session_is_rejected(self) -> None:
+        session = self._post("/api/sessions", {})["id"]
+        approval_id = self.server.hub.approvals.open(session, "bash", {"command": "ls"}, "x")
+        allowed = self.server.hub.approvals.resolve(approval_id, "0::other-session", True)
+        self.assertFalse(allowed)
+        self.server.hub.approvals.resolve(approval_id, session, False)
+
+    def test_without_a_watcher_the_gate_still_refuses(self) -> None:
+        """No page, no approval: the old honest behaviour must survive."""
+        from ppcat.hooks import ToolCall
+
+        tools = self.server.hub._tools_for(self.workspace, 0, "0::nobody-watching")
+        verdict = tools.policy.check(ToolCall(id="1", name="list_dir", arguments={"path": "."}))
+        self.assertFalse(verdict.allowed)
+        # "nobody to ask" must not be logged as "the user said no".
+        self.assertIn("批准通道", verdict.reason)
+        self.assertNotIn("用户拒绝", verdict.reason)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
