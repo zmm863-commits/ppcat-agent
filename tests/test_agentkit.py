@@ -5079,5 +5079,36 @@ class TestRobotSpeakAndFace(unittest.TestCase):
         self.assertIn("30 度", out.content)
 
 
+class TestPython39Compatibility(unittest.TestCase):
+    """Python 3.9 cannot evaluate `int | None` at runtime.
+
+    Only the 3.9 CI job can catch that, and only after a push. This is the
+    local guard: any file that does not opt into postponed annotations must
+    not use PEP 604 unions, because they are evaluated when the function is
+    defined -- including inside a plugin, which is executed at load time.
+    """
+
+    def _files(self):
+        root = Path(__file__).resolve().parents[1]
+        for folder in ("ppcat", "examples"):
+            for path in sorted((root / folder).rglob("*.py")):
+                if "__pycache__" in path.parts:
+                    continue
+                yield path
+
+    def test_no_runtime_union_without_postponed_annotations(self) -> None:
+        import re
+
+        offenders = []
+        for path in self._files():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "from __future__ import annotations" in text:
+                continue
+            # `x: int | None = ...` or `-> str | None:` evaluated at def time
+            if re.search(r"(?::|->)\s*[A-Za-z_][\w.\[\], ]*\s*\|\s*[A-Za-z_]", text):
+                offenders.append(str(path))
+        self.assertEqual(offenders, [], "这些文件没有 future annotations 却用了 X | Y")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
