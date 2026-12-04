@@ -198,7 +198,14 @@ class SessionLog:
 
         for event in events:
             if event.kind == USER_MESSAGE:
-                out.append({"role": "user", "content": str(event.data.get("text") or "")})
+                entry = {"role": "user", "content": str(event.data.get("text") or "")}
+                # Pictures travel as paths in the log and as base64 on the wire
+                # (provider.expand_images). Keeping them out of the event keeps
+                # a device session from growing by megabytes per minute.
+                images = event.data.get("images") or []
+                if images:
+                    entry["images"] = list(images)
+                out.append(entry)
                 continue
             if event.kind != ASSISTANT_MESSAGE:
                 continue

@@ -1,0 +1,13 @@
+[plugin]
+name = "robot"
+version = "0.1.0"
+description = "桌面机器人的三样动作：说一句、转一下头、保持安静。硬件用环境变量接，没接就模拟。"
+author = "泡泡猫"
+homepage = "https://github.com/zmm863-commits/ppcat-agent/tree/main/examples/plugins/robot"
+entry = "plugin.py"
+min_ppcat = "0.3.0"
+
+# 只会执行你在环境变量里配置的三条命令，不写文件、不联网、不起别的进程。
+# 可选值：fs:read（读工作区之外）/ fs:write / net / exec
+# exec 是因为它按你的配置启动子进程（扬声器 / 舵机脚本）。
+permissions = ["exec"]

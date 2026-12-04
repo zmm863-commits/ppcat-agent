@@ -205,6 +205,20 @@ def build_parser() -> argparse.ArgumentParser:
     commit.add_argument("--dry", action="store_true", help="只打印将要提交的内容，不真的提交")
     common(commit)          # --workspace 等公共参数，别再定义一遍
 
+    device = sub.add_parser(
+        "device",
+        help="把它当成一台小机器人跑：有动静就跑一轮，没动静就等着",
+    )
+    device.add_argument("--interval", type=float, default=5.0, help="每隔几秒看一眼（默认 5）")
+    device.add_argument("--cooldown", type=float, default=30.0, help="说完话后静默几秒（默认 30）")
+    device.add_argument("--threshold", type=float, default=0.08, help="画面变化多少算有动静（默认 0.08）")
+    device.add_argument("--camera", default="", metavar="CMD", help="拍照命令，用 {out} 占位")
+    device.add_argument("--speak", default="", metavar="CMD", help="说话命令，用 {text} 占位")
+    device.add_argument("--servo", default="", metavar="CMD", help="转头命令，用 {angle} 占位")
+    device.add_argument("--turns", type=int, default=0, help="跑几次触发后退出（0 = 一直跑）")
+    device.add_argument("--unit", action="store_true", help="只打印 systemd unit，不启动")
+    common(device)
+
     tools_cmd = sub.add_parser("tools", help="list registered tools")
     tools_cmd.add_argument("--workspace", default=".", help="tool sandbox root")
     tools_cmd.add_argument(
@@ -676,6 +690,90 @@ def cmd_commit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_device(args: argparse.Namespace) -> int:
+    """The same agent, driven by a camera instead of a prompt.
+
+    Everything else is unchanged on purpose: same log, same tools, same policy.
+    A robot that cannot be replayed afterwards is just a toy that surprised you.
+    """
+    from . import device as dev
+    from .plat import data_dir
+
+    workspace = Path(args.workspace).resolve()
+    skills = _load_skills(args)
+    config = dev.DeviceConfig(
+        workspace=workspace,
+        frames_dir=data_dir(workspace) / "frames",
+        interval=args.interval,
+        cooldown=args.cooldown,
+        threshold=args.threshold,
+        camera_cmd=args.camera,
+        speak_cmd=args.speak,
+        servo_cmd=args.servo,
+        turns=args.turns,
+    )
+    if args.unit:
+        print(dev.systemd_unit(config))
+        return 0
+
+    session_dir = data_dir(workspace) / "sessions"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    log_path = session_dir / f"device-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+    log = new_session(
+        log_path,
+        persona=args.persona if args.persona != DEFAULT_PERSONA else dev.DEVICE_PERSONA,
+        skills=skills,
+        model=getattr(args, "model", None) or args.provider,
+    )
+    tools = default_tools(workspace)
+    if len(skills):
+        register_skill_tool(tools, skills)
+
+    # The action layer is a plugin like any other; loading it here keeps the
+    # device command from growing a private copy of "speak / look / wait".
+    robot = Path(__file__).resolve().parent.parent / "examples" / "plugins" / "robot" / "plugin.py"
+    specs = list(getattr(args, "plugin", []) or [])
+    if robot.is_file():
+        specs.insert(0, str(robot))
+    args.plugin = specs
+    _apply_plugins(args, tools, skills, workspace)
+    _apply_policy(args, tools)
+
+    agent = Agent(
+        provider=_make_provider(args, log),
+        tools=tools,
+        log=log,
+        max_steps=args.max_steps,
+        token_limit=args.token_limit,
+        cancel=_wire_cancel(),
+        on_event=_make_sink(args.quiet),
+        auto_summarize=args.auto_summarize is not False,
+    )
+
+    cancel = _wire_cancel()
+    print(
+        f"[device] 工作区 {workspace}\n"
+        f"[device] 每 {config.interval:g}s 看一次，静默 {config.cooldown:g}s，"
+        f"变化阈值 {config.threshold:g}\n"
+        f"[device] 相机 {'模拟' if not config.camera_cmd else config.camera_cmd}\n"
+        f"[device] 日志 {log_path}",
+        file=sys.stderr,
+    )
+    stats = dev.run_device(
+        agent,
+        config,
+        stop=lambda: cancel.is_set(),
+        log=lambda line: print(line, file=sys.stderr, flush=True),
+    )
+    log.close()
+    print(
+        f"[device] 看了 {stats.frames} 帧，触发 {stats.triggers} 次，失败 {stats.errors} 次",
+        file=sys.stderr,
+    )
+    print(f"[log] {log_path}", file=sys.stderr)
+    return 0 if stats.errors == 0 else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Answer "will this actually run here?" without guessing."""
     from . import __version__
@@ -1055,6 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
         "resume": cmd_resume,
         "replay": cmd_replay,
         "commit": cmd_commit,
+        "device": cmd_device,
         "tools": cmd_tools,
         "skills": cmd_skills,
         "tool": cmd_tool,

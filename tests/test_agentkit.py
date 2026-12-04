@@ -4817,5 +4817,206 @@ class TestBrowserApproval(unittest.TestCase):
         self.assertNotIn("用户拒绝", verdict.reason)
 
 
+# --- 22. 设备模式：把它当成一台小机器人 -----------------------------------
+
+
+class TestDeviceLoop(unittest.TestCase):
+    """`ppcat device`: a camera instead of a prompt drives the turns."""
+
+    def _config(self, root: Path, **kw):
+        from ppcat.device import DeviceConfig
+
+        options = dict(workspace=root, frames_dir=root / "frames", interval=0.0,
+                       cooldown=0.0, turns=2, sleep=lambda _: None)
+        options.update(kw)
+        return DeviceConfig(**options)
+
+    def test_change_detection_sees_a_colour_change_at_the_same_size(self) -> None:
+        """The first version compared file sizes only, so red -> blue looked
+        like "no change": both frames were 115 bytes."""
+        from ppcat.device import SIMULATED_ROOMS, _solid_png, changed
+
+        red = _solid_png(48, 48, SIMULATED_ROOMS[0])
+        blue = _solid_png(48, 48, SIMULATED_ROOMS[1])
+        self.assertEqual(len(red), len(blue), "这个用例要的就是同尺寸不同内容")
+        self.assertTrue(changed(red, blue, 0.08))
+
+    def test_identical_frames_do_not_trigger(self) -> None:
+        from ppcat.device import SIMULATED_ROOMS, _solid_png, changed
+
+        frame = _solid_png(48, 48, SIMULATED_ROOMS[0])
+        self.assertFalse(changed(frame, frame, 0.08))
+        self.assertTrue(changed(None, frame, 0.08), "第一帧一定算变化")
+
+    def test_small_noise_stays_below_the_threshold(self) -> None:
+        from ppcat.device import SIMULATED_ROOMS, _solid_png, changed
+
+        frame = bytearray(_solid_png(48, 48, SIMULATED_ROOMS[0]))
+        for index in range(0, len(frame), 50):      # 约 2% 的字节
+            frame[index] ^= 0xFF
+        self.assertFalse(changed(bytes(_solid_png(48, 48, SIMULATED_ROOMS[0])), bytes(frame), 0.08))
+
+    def test_the_simulated_camera_produces_a_real_png(self) -> None:
+        from ppcat.device import Camera
+
+        root = _tmpdir()
+        camera = Camera(self._config(root))
+        frame = camera.capture()
+        self.assertTrue(frame.simulated)
+        self.assertEqual(frame.path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_the_loop_triggers_and_stops_at_the_requested_count(self) -> None:
+        from ppcat.device import run_device
+
+        root = _tmpdir()
+        calls: list[str] = []
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "dev.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                calls.append("turn")
+                return None
+
+        stats = run_device(FakeAgent(), self._config(root, cooldown=0.0))
+        self.assertEqual(stats.triggers, 2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(stats.frames, 2)
+
+    def test_cooldown_suppresses_a_second_trigger(self) -> None:
+        from ppcat.device import run_device
+
+        root = _tmpdir()
+        clock = {"now": 100.0}
+        calls: list[str] = []
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "dev.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                calls.append("turn")
+                clock["now"] += 1.0        # 只过了一秒，远小于冷却
+                return None
+
+        config = self._config(
+            root, turns=0, max_frames=3, cooldown=30.0, clock=lambda: clock["now"]
+        )
+        stats = run_device(FakeAgent(), config)
+        self.assertEqual(len(calls), 1, "冷却期里不该再跑一轮")
+        self.assertEqual(stats.frames, 3)
+
+    def test_the_trigger_message_carries_the_picture(self) -> None:
+        from ppcat.device import run_device
+
+        root = _tmpdir()
+        seen: list[dict] = []
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "dev.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                last = [e for e in self.log.events if e.kind == "user.message"][-1]
+                seen.append(last.data)
+                return None
+
+        run_device(FakeAgent(), self._config(root, turns=1))
+        self.assertEqual(len(seen), 1)
+        self.assertIn("images", seen[0])
+        self.assertTrue(seen[0]["images"][0].endswith(".png"))
+
+    def test_a_failing_camera_does_not_kill_the_device(self) -> None:
+        from ppcat.device import Camera
+
+        root = _tmpdir()
+        camera = Camera(self._config(root, camera_cmd="exit 7"))
+        frame = camera.capture()
+        self.assertTrue(frame.simulated, "相机坏了要退回模拟，不是崩掉")
+        self.assertTrue(frame.path.is_file())
+
+    def test_speak_and_look_run_without_hardware(self) -> None:
+        from ppcat.device import Neck, Voice
+
+        root = _tmpdir()
+        config = self._config(root)
+        self.assertIn("说：有人来了", Voice(config).say("有人来了"))
+        self.assertIn("30 度", Neck(config).look(30))
+        self.assertIn("90", Neck(config).look(999))     # 越界被夹住
+
+    def test_a_configured_command_is_really_run(self) -> None:
+        import sys
+
+        from ppcat.device import Voice
+
+        root = _tmpdir()
+        script = root / "say.py"
+        script.write_text(
+            "import sys, pathlib\n"
+            "pathlib.Path(sys.argv[1]).write_text(sys.argv[2], encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        out = root / "said.txt"
+        config = self._config(
+            root, speak_cmd=f'"{sys.executable}" "{script}" "{out}" "{{text}}"'
+        )
+        Voice(config).say("你好")
+        self.assertEqual(out.read_text(encoding="utf-8"), "你好")
+
+    def test_systemd_unit_is_printable(self) -> None:
+        from ppcat.device import systemd_unit
+
+        unit = systemd_unit(self._config(_tmpdir()))
+        self.assertIn("[Service]", unit)
+        self.assertIn("ExecStart=", unit)
+        self.assertIn("Restart=always", unit)
+        self.assertIn("ppcat.cli device", unit)
+
+
+class TestImageMessages(unittest.TestCase):
+    """Pictures travel as paths in the log and as data URIs on the wire."""
+
+    def test_a_user_message_can_carry_pictures(self) -> None:
+        from ppcat.provider import expand_images
+
+        picture = _tmpdir() / "a.png"
+        picture.write_bytes(b"\x89PNG\r\n\x1a\n0000")
+        expanded = expand_images(
+            [{"role": "user", "content": "看看这个", "images": [str(picture)]}]
+        )
+        content = expanded[0]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0]["text"], "看看这个")
+        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_a_vanished_picture_degrades_to_text(self) -> None:
+        from ppcat.provider import expand_images
+
+        expanded = expand_images(
+            [{"role": "user", "content": "看看这个", "images": ["/nope/x.png"]}]
+        )
+        self.assertEqual(expanded[0]["content"], "看看这个")
+
+    def test_the_log_keeps_paths_and_rebuilds_them(self) -> None:
+        from ppcat.events import USER_MESSAGE
+        from ppcat.log import SessionLog
+
+        path = _tmpdir() / "s.jsonl"
+        log = SessionLog.create(path, "sys", "m")
+        log.append(USER_MESSAGE, {"text": "画面", "images": ["/tmp/f.png"]}, durable=True)
+        messages = log.messages()
+        log.close()
+        user = [m for m in messages if m["role"] == "user"][-1]
+        self.assertEqual(user["images"], ["/tmp/f.png"])
+        self.assertNotIn("base64", str(user), "日志里不能存 base64")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

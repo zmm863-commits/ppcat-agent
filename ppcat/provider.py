@@ -18,11 +18,14 @@ adapter, or you will fight it at the first cancellation.
 
 from __future__ import annotations
 
+import base64
+
 import json
 import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Union, Iterator, Protocol
 
 
@@ -179,6 +182,42 @@ class DemoProvider:
 # --- OpenAI-compatible provider: the one you use for real ------------------
 
 
+def expand_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Turn `{"role": "user", "images": [path]}` into OpenAI content parts.
+
+    The log stores image *paths*, not base64: a session with a hundred frames
+    must not become a hundred megabytes of JSON. The bytes come back here, once
+    per request, from the file on disk.
+
+    A missing image is dropped rather than raised: the frame may have been
+    cleaned up by then, and losing one picture must not lose the turn.
+    """
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        images = message.get("images") or []
+        if not images or message.get("role") != "user":
+            out.append({k: v for k, v in message.items() if k != "images"})
+            continue
+        parts: list[dict[str, Any]] = [{"type": "text", "text": str(message.get("content") or "")}]
+        for raw in images:
+            try:
+                data = Path(raw).read_bytes()
+            except OSError:
+                continue
+            suffix = Path(raw).suffix.lower()
+            mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+            encoded = base64.b64encode(data).decode("ascii")
+            parts.append(
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+            )
+        if len(parts) == 1:
+            # Nothing readable: send it as plain text rather than an empty part list.
+            out.append({"role": "user", "content": parts[0]["text"]})
+        else:
+            out.append({"role": "user", "content": parts})
+    return out
+
+
 class OpenAICompatProvider:
     """Any `/chat/completions` + SSE server: OpenAI, DeepSeek, Ollama, vLLM.
 
@@ -214,7 +253,7 @@ class OpenAICompatProvider:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": expand_images(messages),
             "stream": True,
         }
         if tools:

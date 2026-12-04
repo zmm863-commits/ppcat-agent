@@ -1,0 +1,345 @@
+"""`ppcat device`: run the agent as a small always-on robot.
+
+The shape of the problem is different from `ppcat run`. There is no user typing:
+something in the world changes, and that change is the prompt. So the loop is
+
+    capture a frame -> did it change? -> if yes, run one turn -> the turn speaks
+    -> wait out a cooldown -> repeat
+
+Three decisions worth stating:
+
+1. **Change detection is cheap and dumb on purpose.** Two frames are "the same"
+   when their bytes are identical, and "different enough" when the file size
+   moved by more than a threshold. Real motion detection needs an image library,
+   and this project has no dependencies. A JPEG that changes size by 10% is a
+   JPEG whose content changed; that is enough to decide "look at this one".
+
+2. **The model decides whether to speak.** The trigger only says "the picture
+   changed". If every change produced a sentence, the robot would narrate the
+   air moving. The tools are `speak`, `look` and `wait`; silence is a legal
+   answer, and the prompt says so.
+
+3. **Hardware is a command, not a driver.** Camera, speaker and servo are
+   configured as shell commands with a placeholder (`{out}`, `{text}`,
+   `{angle}`). Termux, Raspberry Pi and a laptop each have different tools, and
+   none of them should require a Python binding here. When no command is
+   configured the device runs in simulation: it still captures (a synthetic
+   frame), still triggers, still logs. That is what makes it testable.
+"""
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+# How much the frame size has to move before we call it "something happened".
+# Too small and a compression artefact triggers a turn; too large and a person
+# walking past does not. 8% was picked by looking at two frames of the same
+# empty room versus the same room with a chair moved.
+DEFAULT_THRESHOLD = 0.08
+DEFAULT_INTERVAL = 5.0
+DEFAULT_COOLDOWN = 30.0
+
+DEVICE_PERSONA = (
+    "你是一个桌面机器人的大脑，坐在一个能看到前方的小盒子里。"
+    "你的输入是一张刚拍的画面，你的输出只能是三种动作：说一句话、转一下头、或者什么都不做。"
+    "看到画面变化时，先判断值不值得说话：有人经过、有新东西出现、有动静，可以说；"
+    "光线轻微变化、画面只是噪声，就保持安静。"
+    "不要描述画面，不要解释你在做什么，只说真正需要说出口的那一句。"
+    "说的时候简短、自然，像一个人在房间里随口说的话。"
+)
+
+
+@dataclass
+class DeviceConfig:
+    """Everything the loop needs, so the loop itself stays testable."""
+
+    workspace: Path
+    frames_dir: Path
+    interval: float = DEFAULT_INTERVAL
+    cooldown: float = DEFAULT_COOLDOWN
+    threshold: float = DEFAULT_THRESHOLD
+    camera_cmd: str = ""
+    speak_cmd: str = ""
+    servo_cmd: str = ""
+    turns: int = 0                      # 0 = run until stopped
+    # A ceiling on frames looked at. `turns` counts triggers, and a long
+    # cooldown can mean no trigger for hours; without this a test that asks for
+    # three triggers in a quiet room never returns.
+    max_frames: int = 0                 # 0 = no ceiling
+    # Injected by tests; the real loop uses time.sleep / time.monotonic.
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+
+
+@dataclass
+class Frame:
+    path: Path
+    size: int
+    digest: str
+    simulated: bool = False
+
+
+def frame_signature(data: bytes) -> tuple[int, str]:
+    return len(data), hashlib.sha256(data).hexdigest()[:16]
+
+
+def changed(previous: bytes | None, current: bytes, threshold: float) -> bool:
+    """Whether this frame is different enough to be worth a look.
+
+    File size alone was the first attempt and it was wrong in the obvious case:
+    two pictures of the same resolution compress to nearly the same size, so a
+    room going from red light to blue light looked like "no change" (both 115
+    bytes). The share of differing bytes is cheap, needs no image library, and
+    moves when the picture moves.
+
+    This over-triggers on sensor noise by design: a missed event is worse than
+    a model that looks and decides to stay quiet.
+    """
+    if previous is None:
+        return True
+    if previous == current:
+        return False                     # byte-identical: nothing moved
+    span = min(len(previous), len(current))
+    if span == 0:
+        return True
+    same = sum(1 for a, b in zip(previous, current) if a == b)
+    return (1 - same / span) >= threshold
+
+
+def _run(cmd: str, timeout: float = 20.0) -> tuple[int, str]:
+    """Run one hardware command. Missing commands are a report, not a crash."""
+    try:
+        done = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, f"{type(exc).__name__}: {exc}"
+    return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    """A minimal PNG, so the simulated camera produces something a model can see.
+
+    Writing a real image instead of a placeholder blob matters: the whole point
+    of the simulation is to prove that "picture in, sentence out" works end to
+    end without buying hardware.
+    """
+    import struct
+    import zlib
+
+    row = b"\x00" + bytes(rgb) * width
+    raw = row * height
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+# Two "rooms" the simulated camera alternates between. Red and blue are far
+# apart in every colour space, so a model that answers "红色" is really looking.
+SIMULATED_ROOMS = ((198, 46, 46), (46, 72, 198))
+
+
+class Camera:
+    """Capture one frame, or a synthetic one when no camera is configured."""
+
+    def __init__(self, config: DeviceConfig):
+        self.config = config
+        self.config.frames_dir.mkdir(parents=True, exist_ok=True)
+        self.count = 0
+
+    def capture(self) -> Frame:
+        self.count += 1
+        # The simulated frames are PNGs (hand-written encoder); a real camera
+        # decides its own format, and JPEG is what they all default to.
+        suffix = ".jpg" if self.config.camera_cmd else ".png"
+        target = self.config.frames_dir / f"frame-{self.count:05d}{suffix}"
+        command = self.config.camera_cmd
+        if not command:
+            return self._simulate(target)
+        code, output = _run(command.replace("{out}", str(target)))
+        if code != 0 or not target.is_file():
+            # A camera that fails must not stop the robot: fall back to a
+            # synthetic frame and let the log say what happened.
+            frame = self._simulate(target)
+            frame.simulated = True
+            return frame
+        return self._describe(target)
+
+    def _simulate(self, target: Path) -> Frame:
+        body = _solid_png(48, 48, SIMULATED_ROOMS[self.count % len(SIMULATED_ROOMS)])
+        target.write_bytes(body)
+        size, digest = frame_signature(body)
+        return Frame(target, size, digest, simulated=True)
+
+    def _describe(self, target: Path) -> Frame:
+        data = target.read_bytes()
+        size, digest = frame_signature(data)
+        return Frame(target, size, digest)
+
+
+class Voice:
+    """Speak, or write the sentence to the log when there is no speaker."""
+
+    def __init__(self, config: DeviceConfig):
+        self.config = config
+        self.spoken: list[str] = []
+
+    def say(self, text: str) -> str:
+        body = " ".join(str(text).split())[:400]
+        if not body:
+            return "没有内容可说"
+        self.spoken.append(body)
+        command = self.config.speak_cmd
+        if not command:
+            return f"(模拟) 说：{body}"
+        code, output = _run(command.replace("{text}", body.replace('"', "'")))
+        if code != 0:
+            return f"说了，但扬声器命令失败（{code}）：{output.strip()[:120]}"
+        return f"说：{body}"
+
+
+class Neck:
+    """Turn the head, if there is a head to turn."""
+
+    def __init__(self, config: DeviceConfig):
+        self.config = config
+        self.angle = 0
+
+    def look(self, angle: int) -> str:
+        target = max(-90, min(90, int(angle)))
+        command = self.config.servo_cmd
+        self.angle = target
+        if not command:
+            return f"(模拟) 转到 {target} 度"
+        code, output = _run(command.replace("{angle}", str(target)))
+        if code != 0:
+            return f"舵机命令失败（{code}）：{output.strip()[:120]}"
+        return f"转到 {target} 度"
+
+
+@dataclass
+class DeviceStats:
+    frames: int = 0
+    triggers: int = 0
+    spoken: list[str] = field(default_factory=list)
+    errors: int = 0
+
+
+def trigger_message(frame: Frame) -> str:
+    """The prompt that turns a changed picture into one turn of work."""
+    return (
+        "画面刚拍下来，就在这条消息里。它和上一帧不一样了。\n"
+        "判断一下值不值得说话：\n"
+        "- 有人、有新东西、有明显动静：用 speak 说一句，需要的话用 look 转过去\n"
+        "- 只是光线或噪声变化：调用 wait，不要出声\n"
+        "只做一件事，然后停下。"
+    )
+
+
+def run_device(
+    agent: Any,
+    config: DeviceConfig,
+    stop: Callable[[], bool] | None = None,
+    log: Callable[[str], None] | None = None,
+) -> DeviceStats:
+    """The device loop. Returns when `turns` is reached or `stop()` is true."""
+    say = log or (lambda line: None)
+    camera = Camera(config)
+    stats = DeviceStats()
+    previous: bytes | None = None
+    last_spoke = -1e9
+
+    while True:
+        if stop is not None and stop():
+            say("[device] 收到停止信号")
+            return stats
+        frame = camera.capture()
+        stats.frames += 1
+        try:
+            current = frame.path.read_bytes()
+        except OSError:
+            current = b""
+
+        if changed(previous, current, config.threshold):
+            now = config.clock()
+            if now - last_spoke >= config.cooldown:
+                stats.triggers += 1
+                say(
+                    f"[device] 第 {stats.triggers} 次触发：{frame.path.name} "
+                    f"（{frame.size} 字节{'，模拟' if frame.simulated else ''}）"
+                )
+                try:
+                    agent.log.append(
+                        "user.message",
+                        {"text": trigger_message(frame), "images": [str(frame.path)]},
+                        durable=True,
+                    )
+                    agent.run(None)
+                except Exception as exc:  # noqa: BLE001 - a device must keep standing
+                    stats.errors += 1
+                    say(f"[device] 这一轮失败：{type(exc).__name__}: {exc}")
+                last_spoke = now
+            else:
+                say("[device] 有变化，但还在冷却期")
+        previous = current
+
+        if config.turns and stats.triggers >= config.turns:
+            say(f"[device] 完成 {stats.triggers} 次触发，退出")
+            return stats
+        if config.max_frames and stats.frames >= config.max_frames:
+            say(f"[device] 看满 {stats.frames} 帧，退出")
+            return stats
+        config.sleep(config.interval)
+
+
+SYSTEMD_TEMPLATE = """[Unit]
+Description=ppcat agent device ({workspace})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={workspace}
+Environment=PPCAT_HOME={home}
+ExecStart={python} -m ppcat.cli device --workspace {workspace} --interval {interval} --cooldown {cooldown}{extra}
+Restart=always
+RestartSec=5
+# The log is the only source of truth, so it must survive a crash of the service
+# itself, not just of the agent.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def systemd_unit(config: DeviceConfig, python: str | None = None, extra: str = "") -> str:
+    """A unit file the user can drop into /etc/systemd/system and enable."""
+    interpreter = python or shutil.which("python3") or "python3"
+    return SYSTEMD_TEMPLATE.format(
+        workspace=config.workspace,
+        home=Path.home() / ".ppcat",
+        python=interpreter,
+        interval=config.interval,
+        cooldown=config.cooldown,
+        extra=extra,
+    )
