@@ -66,6 +66,7 @@ class Backend:
     camera: str = ""
     speak: str = ""
     servo: str = ""
+    mic: str = ""
     notes: list[str] = field(default_factory=list)
 
     def describe(self) -> str:
@@ -73,6 +74,7 @@ class Backend:
         lines.append(f"[device] 相机 {'模拟（没找到可用的拍照命令）' if not self.camera else self.camera}")
         lines.append(f"[device] 说话 {'只写日志（没找到 TTS）' if not self.speak else self.speak}")
         lines.append(f"[device] 转头 {'模拟' if not self.servo else self.servo}")
+        lines.append(f"[device] 听声音 {'没接麦克风' if not self.mic else self.mic}")
         lines += [f"[device] 提示 {note}" for note in self.notes]
         return "\n".join(lines)
 
@@ -88,6 +90,10 @@ CAMERA_CANDIDATES = (
     ("libcamera-still", "libcamera-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
     ("imagesnap", "imagesnap -q {out}"),
     ("fswebcam", "fswebcam -q --no-banner -r 640x480 {out}"),
+)
+MIC_CANDIDATES = (
+    # 2 秒、16k、单声道：够判断"有没有动静"，又不至于每轮等太久
+    ("termux-microphone-record", "termux-microphone-record -f {out} -l 2 -r 16000 -c"),
 )
 SPEAK_CANDIDATES = (
     ("termux-tts-speak", "termux-tts-speak {text}"),
@@ -133,9 +139,23 @@ def detect_backends(
         if find(name):
             backend.camera = command
             break
+    # A phone camera has no resolution flag: one frame is ~2.4 MB, and every
+    # trigger ships it to the model. ffmpeg is a 40 MB install but cuts that by
+    # ~50x, which decides whether this is usable on a phone.
+    if backend.camera.startswith("termux-camera-photo") and find("ffmpeg"):
+        backend.camera = (
+            "termux-camera-photo -c 0 {out} && "
+            "ffmpeg -y -loglevel error -i {out} -vf scale=640:-1 {out}.small.jpg && "
+            "mv -f {out}.small.jpg {out}"
+        )
+        backend.notes.append("照片会被 ffmpeg 缩到 640 宽（原图约 2.4 MB）")
     for name, command in SPEAK_CANDIDATES:
         if find(name):
             backend.speak = command
+            break
+    for name, command in MIC_CANDIDATES:
+        if find(name):
+            backend.mic = command
             break
 
     if platform == "termux":
@@ -146,10 +166,11 @@ def detect_backends(
             )
         backend.notes.append("手机后台会被系统杀掉：先跑 termux-wake-lock，或者用 tmux 挂着")
         backend.notes.append("相机要存储权限：termux-setup-storage")
-        if backend.camera.startswith("termux-camera-photo"):
+        if backend.camera == "termux-camera-photo -c 0 {out}":
+            # Only when ffmpeg is missing: with it the command already shrinks.
             backend.notes.append(
                 "手机相机拍的是全分辨率（实测 2.4 MB/张），每次触发都要上传；"
-                "想快就用 pkg install ffmpeg 再缩到 640 宽"
+                "pkg install ffmpeg 之后会自动缩到 640 宽"
             )
     elif platform == "raspberry-pi":
         backend.notes.append("老系统用 libcamera-still，Bookworm 之后改名 rpicam-still")
@@ -176,6 +197,10 @@ class DeviceConfig:
     camera_cmd: str = ""
     speak_cmd: str = ""
     servo_cmd: str = ""
+    mic_cmd: str = ""
+    # Below this, a room is "quiet". RMS of ordinary speech at arm's length
+    # lands around 0.05-0.15; a fan or air conditioner sits under 0.01.
+    loudness: float = 0.05
     turns: int = 0                      # 0 = run until stopped
     # A ceiling on frames looked at. `turns` counts triggers, and a long
     # cooldown can mean no trigger for hours; without this a test that asks for
@@ -303,6 +328,59 @@ class Camera:
         return Frame(target, size, digest)
 
 
+def wav_loudness(path: Path) -> float:
+    """Loudness of a wav file, 0..1. Standard library only.
+
+    `termux-microphone-record` writes wav; `wave` + `array` read it without any
+    decoder. RMS over the whole clip is crude, but the question is only "is
+    there something happening in the room", not "what was said".
+    """
+    import array
+    import math
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as handle:
+            width = handle.getsampwidth()
+            frames = handle.readframes(handle.getnframes())
+    except (OSError, wave.Error, EOFError):
+        return 0.0
+    if not frames:
+        return 0.0
+    if width == 2:
+        samples = array.array("h", frames)
+        peak = 32768.0
+    elif width == 1:
+        # 8-bit wav is unsigned, centred on 128
+        samples = array.array("b", bytes((byte - 128) & 0xFF for byte in frames))
+        peak = 128.0
+    else:
+        return 0.0
+    if not len(samples):
+        return 0.0
+    total = sum(sample * sample for sample in samples)
+    return math.sqrt(total / len(samples)) / peak
+
+
+class Ear:
+    """Listen for a moment, or fake it when there is no microphone command."""
+
+    def __init__(self, config: "DeviceConfig"):
+        self.config = config
+        self.count = 0
+
+    def listen(self) -> tuple[float, Path | None]:
+        self.count += 1
+        target = self.config.frames_dir / f"ear-{self.count:05d}.wav"
+        command = self.config.mic_cmd
+        if not command:
+            return 0.0, None
+        code, _ = _run(command.replace("{out}", str(target)), timeout=15.0)
+        if code != 0 or not target.is_file():
+            return 0.0, None
+        return wav_loudness(target), target
+
+
 class Voice:
     """Speak, or write the sentence to the log when there is no speaker."""
 
@@ -348,18 +426,51 @@ class DeviceStats:
     frames: int = 0
     triggers: int = 0
     spoken: list[str] = field(default_factory=list)
+    heard: int = 0
     errors: int = 0
 
 
-def trigger_message(frame: Frame) -> str:
-    """The prompt that turns a changed picture into one turn of work."""
-    return (
-        "画面刚拍下来，就在这条消息里。它和上一帧不一样了。\n"
-        "判断一下值不值得说话：\n"
-        "- 有人、有新东西、有明显动静：用 speak 说一句，需要的话用 look 转过去\n"
-        "- 只是光线或噪声变化：调用 wait，不要出声\n"
-        "只做一件事：调用一次 speak 或 wait 之后就结束这一轮，不要再调用任何工具。"
-    )
+def recent_speech(agent: Any, limit: int = 3) -> list[str]:
+    """What it already said, so it does not greet the same person twice.
+
+    Read back out of the log rather than held in memory: the log is the only
+    source of truth here, and after a restart the loop still knows.
+    """
+    said: list[str] = []
+    try:
+        events = list(agent.log.events)
+    except Exception:  # noqa: BLE001 - a missing log is not worth a crash
+        return said
+    for event in events:
+        if event.kind != "tool.result":
+            continue
+        if str(event.data.get("name") or "") != "speak":
+            continue
+        content = str(event.data.get("content") or "")
+        if content.startswith("说："):
+            said.append(content[2:].split("（")[0].strip())
+    return said[-limit:]
+
+
+def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: float = 0.0,
+                    said: list[str] | None = None) -> str:
+    """The prompt that turns one changed picture (and maybe a sound) into a turn."""
+    signals: list[str] = []
+    if picture_changed:
+        signals.append("画面和上一帧不一样了")
+    if loudness > 0:
+        signals.append(f"这一小段时间里有声音（响度 {loudness:.2f}，0 到 1）")
+    lines = [
+        "刚拍的一张画面就在这条消息里。" + ("；".join(signals) or "没有明显变化") + "。",
+        "判断一下值不值得说话：",
+        "- 有人、有新东西、有明显动静（画面或声音）：用 speak 说一句，需要的话用 look 转过去",
+        "- 只是光线变化、空调风声、远处杂音：调用 wait，不要出声",
+    ]
+    if said:
+        lines.append("你最近说过：" + " / ".join(f"「{line}」" for line in said))
+        lines.append("如果这次没有新内容，就不要再重复一遍。")
+    lines.append("只做一件事：调用一次 speak 或 wait 之后就结束这一轮，不要再调用任何工具。")
+    return "\n".join(lines)
 
 
 def run_device(
@@ -371,6 +482,7 @@ def run_device(
     """The device loop. Returns when `turns` is reached or `stop()` is true."""
     say = log or (lambda line: None)
     camera = Camera(config)
+    ear = Ear(config)
     stats = DeviceStats()
     previous: bytes | None = None
     last_spoke = -1e9
@@ -386,7 +498,14 @@ def run_device(
         except OSError:
             current = b""
 
-        if changed(previous, current, config.threshold):
+        loudness = 0.0
+        if config.mic_cmd:
+            loudness, _ = ear.listen()
+            if loudness >= config.loudness:
+                stats.heard += 1
+
+        picture_changed = changed(previous, current, config.threshold)
+        if picture_changed or loudness >= config.loudness:
             now = config.clock()
             if now - last_spoke >= config.cooldown:
                 stats.triggers += 1
@@ -394,10 +513,23 @@ def run_device(
                     f"[device] 第 {stats.triggers} 次触发：{frame.path.name} "
                     f"（{frame.size} 字节{'，模拟' if frame.simulated else ''}）"
                 )
+                if picture_changed:
+                    why = "画面变了"
+                else:
+                    why = f"有声音（{loudness:.2f}）"
+                say(f"[device]    信号：{why}")
                 try:
                     agent.log.append(
                         "user.message",
-                        {"text": trigger_message(frame), "images": [str(frame.path)]},
+                        {
+                            "text": trigger_message(
+                                frame,
+                                picture_changed=picture_changed,
+                                loudness=loudness if loudness >= config.loudness else 0.0,
+                                said=recent_speech(agent),
+                            ),
+                            "images": [str(frame.path)],
+                        },
                         durable=True,
                     )
                     agent.run(None)

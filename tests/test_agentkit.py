@@ -5171,5 +5171,131 @@ class TestTermuxRobot(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class TestDeviceEars(unittest.TestCase):
+    """声音触发、照片压缩、别把同一句话说第二遍。"""
+
+    def _wav(self, root: Path, name: str, amplitude: int, seconds: float = 0.5):
+        import array
+        import wave
+
+        path = root / name
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            frames = array.array(
+                "h", [amplitude * (1 if index % 2 else -1) for index in range(int(16000 * seconds))]
+            )
+            handle.writeframes(frames.tobytes())
+        return path
+
+    def test_a_quiet_room_and_a_loud_room_read_differently(self) -> None:
+        from ppcat.device import wav_loudness
+
+        root = _tmpdir()
+        quiet = wav_loudness(self._wav(root, "q.wav", 300))
+        loud = wav_loudness(self._wav(root, "l.wav", 12000))
+        self.assertLess(quiet, 0.05, "空调声不该被当成有人在说话")
+        self.assertGreater(loud, 0.3)
+        self.assertGreater(loud, quiet * 10)
+
+    def test_a_missing_or_broken_wav_is_silence_not_a_crash(self) -> None:
+        from ppcat.device import wav_loudness
+
+        root = _tmpdir()
+        self.assertEqual(wav_loudness(root / "nope.wav"), 0.0)
+        broken = root / "broken.wav"
+        broken.write_bytes(b"not a wav at all")
+        self.assertEqual(wav_loudness(broken), 0.0)
+
+    def test_a_sound_alone_can_trigger_a_turn(self) -> None:
+        from ppcat.device import DeviceConfig, run_device
+
+        root = _tmpdir()
+        said: list[dict] = []
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "dev.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                said.append(dict(self.log.events[-1].data))
+                return None
+
+        # 画面完全不变（相机返回同一张图），但麦克风一直很响
+        config = DeviceConfig(
+            workspace=root,
+            frames_dir=root / "frames",
+            interval=0.0,
+            cooldown=0.0,
+            turns=1,
+            sleep=lambda _: None,
+            mic_cmd=f'"{sys.executable}" -c "import wave,array,sys;'
+                    f"w=wave.open(sys.argv[1],'wb');w.setnchannels(1);w.setsampwidth(2);"
+                    f"w.setframerate(16000);w.writeframes(array.array('h',[9000,-9000]*8000).tobytes());"
+                    f'w.close()" {{out}}',
+        )
+        stats = run_device(FakeAgent(), config)
+        self.assertEqual(stats.triggers, 1)
+        self.assertEqual(stats.heard, 1)
+        self.assertIn("声音", said[0]["text"])
+
+    def test_it_is_told_what_it_already_said(self) -> None:
+        from ppcat.device import recent_speech
+
+        root = _tmpdir()
+        from ppcat.log import SessionLog
+
+        log = SessionLog.create(root / "s.jsonl", "sys", "m")
+        log.append("tool.result", {"call_id": "c1", "name": "speak",
+                                   "content": "说：有人来了（本轮完成）", "is_error": False}, durable=True)
+        log.append("tool.result", {"call_id": "c2", "name": "wait",
+                                   "content": "保持安静", "is_error": False}, durable=True)
+
+        class FakeAgent:
+            pass
+
+        agent = FakeAgent()
+        agent.log = log
+        self.assertEqual(recent_speech(agent), ["有人来了"])
+        log.close()
+
+    def test_the_trigger_message_carries_the_signal_and_the_history(self) -> None:
+        from ppcat.device import Frame, trigger_message
+
+        frame = Frame(Path("/tmp/f.jpg"), 10, "abc")
+        text = trigger_message(frame, picture_changed=False, loudness=0.31, said=["有人来了"])
+        self.assertIn("声音", text)
+        self.assertIn("0.31", text)
+        self.assertIn("有人来了", text)
+        self.assertNotIn("画面和上一帧不一样", text)
+
+    def test_ffmpeg_getting_found_shrinks_the_camera_command(self) -> None:
+        from ppcat.device import detect_backends
+
+        available = {"termux-camera-photo", "termux-tts-speak", "ffmpeg"}
+
+        def find(name):
+            return "/x/" + name if name in available else None
+
+        backend = detect_backends(which=find, env={"PREFIX": "/data/data/com.termux/files/usr"})
+        self.assertIn("scale=640", backend.camera)
+        self.assertTrue(any("640" in note for note in backend.notes))
+
+    def test_without_ffmpeg_it_says_how_to_get_it(self) -> None:
+        from ppcat.device import detect_backends
+
+        available = {"termux-camera-photo", "termux-tts-speak"}
+
+        def find(name):
+            return "/x/" + name if name in available else None
+
+        backend = detect_backends(which=find, env={"PREFIX": "/data/data/com.termux/files/usr"})
+        self.assertNotIn("scale", backend.camera)
+        self.assertTrue(any("ffmpeg" in note for note in backend.notes))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

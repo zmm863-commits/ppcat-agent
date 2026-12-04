@@ -215,6 +215,8 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--camera", default="", metavar="CMD", help="拍照命令，用 {out} 占位")
     device.add_argument("--speak", default="", metavar="CMD", help="说话命令，用 {text} 占位")
     device.add_argument("--servo", default="", metavar="CMD", help="转头命令，用 {angle} 占位")
+    device.add_argument("--mic", default="", metavar="CMD", help="录音命令，用 {out} 占位")
+    device.add_argument("--loudness", type=float, default=0.05, help="多响算有动静（0-1，默认 0.05）")
     device.add_argument("--turns", type=int, default=0, help="跑几次触发后退出（0 = 一直跑）")
     device.add_argument("--unit", action="store_true", help="只打印 systemd unit，不启动")
     common(device)
@@ -722,6 +724,8 @@ def cmd_device(args: argparse.Namespace) -> int:
         os.environ["PPCAT_SERVO_CMD"] = args.servo
     if args.camera:
         os.environ["PPCAT_CAMERA_CMD"] = args.camera
+    if args.mic:
+        os.environ["PPCAT_MIC_CMD"] = args.mic
 
     config = dev.DeviceConfig(
         workspace=workspace,
@@ -732,6 +736,8 @@ def cmd_device(args: argparse.Namespace) -> int:
         camera_cmd=args.camera,
         speak_cmd=args.speak,
         servo_cmd=args.servo,
+        mic_cmd=args.mic,
+        loudness=args.loudness,
         turns=args.turns,
     )
     if args.unit:
