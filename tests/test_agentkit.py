@@ -5018,5 +5018,66 @@ class TestImageMessages(unittest.TestCase):
         self.assertNotIn("base64", str(user), "日志里不能存 base64")
 
 
+class TestRobotSpeakAndFace(unittest.TestCase):
+    """说话时看着人：一个工具做完边转边说的两件事。"""
+
+    def _plugin(self, root: Path, log: Path):
+        import importlib.util
+
+        import os as _os
+
+        script = root / "act.py"
+        script.write_text(
+            "import sys, pathlib\n"
+            "pathlib.Path(sys.argv[1]).write_text(sys.argv[2], encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        _os.environ["PPCAT_SERVO_CMD"] = f'"{sys.executable}" "{script}" "{log}" "look {{angle}}"'
+        _os.environ["PPCAT_SPEAK_CMD"] = f'"{sys.executable}" "{script}" "{log}" "say {{text}}"'
+        self.addCleanup(_os.environ.pop, "PPCAT_SERVO_CMD", None)
+        self.addCleanup(_os.environ.pop, "PPCAT_SPEAK_CMD", None)
+
+        path = Path(__file__).resolve().parents[1] / "examples" / "plugins" / "robot" / "plugin.py"
+        spec = importlib.util.spec_from_file_location("ppcat_test_robot", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        from ppcat.plugins import PluginContext
+        from ppcat.skills import SkillRegistry
+        from ppcat.tools import ToolRegistry
+
+        ctx = PluginContext(tools=ToolRegistry(), skills=SkillRegistry(), workspace=root)
+        module.register(ctx)
+        return ctx.tools
+
+    def test_speak_with_look_turns_then_talks(self) -> None:
+        import sys
+
+        root = _tmpdir()
+        log = root / "actions.txt"
+        tools = self._plugin(root, log)
+        out = tools.run([{"id": "1", "name": "speak",
+                           "arguments": {"text": "有人来了", "look_at": -40}}])[0]
+        self.assertFalse(out.is_error, out.content)
+        self.assertIn("转到 -40 度", out.content)
+        self.assertIn("说：有人来了", out.content)
+        # 顺序：先转，后说
+        self.assertLess(out.content.index("转到"), out.content.index("说："))
+
+    def test_speak_without_look_does_not_move(self) -> None:
+        root = _tmpdir()
+        log = root / "actions.txt"
+        tools = self._plugin(root, log)
+        out = tools.run([{"id": "1", "name": "speak", "arguments": {"text": "嗯"}}])[0]
+        self.assertNotIn("转到", out.content)
+        self.assertIn("说：嗯", out.content)
+
+    def test_look_still_works_on_its_own(self) -> None:
+        root = _tmpdir()
+        log = root / "actions.txt"
+        tools = self._plugin(root, log)
+        out = tools.run([{"id": "1", "name": "look", "arguments": {"angle": 30}}])[0]
+        self.assertIn("30 度", out.content)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

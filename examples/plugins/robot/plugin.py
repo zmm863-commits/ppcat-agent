@@ -21,9 +21,15 @@
 # SPDX-License-Identifier: MIT
 
 import os
+import time
 from pathlib import Path
 
 from ppcat.device import DeviceConfig, Neck, Voice
+
+# 舵机从收到角度到转到位大约 0.15-0.3 秒。说早了会像"声音先到、头后到"。
+SERVO_SETTLE = 0.25
+# 同一轮里两次开口的最小间隔。一轮通常几秒，3 秒足够区分"又说了一句"和"再说一遍"。
+SPEAK_DEBOUNCE = 3.0
 
 
 def register(ctx) -> None:
@@ -37,15 +43,55 @@ def register(ctx) -> None:
     voice = Voice(config)
     neck = Neck(config)
 
+    # 一段话说完之后，模型很容易再调一次工具"确认"，于是一轮用光所有步数。
+    # 时间守卫是这里最简单有效的刹车：同一轮里重复开口只执行第一次。
+    said_at = {"when": 0.0}
+
+    def speak_and_face(text: str, look_at: int | None = None) -> str:
+        """转过去，再开口。
+
+        Why one tool instead of two calls: the model reliably says something and
+        unreliably remembers to turn first, so "说的同时看着人" kept coming out
+        as "对着墙说话". Ordering is physical — the head arrives before the
+        sentence starts, and a servo needs a moment to get there.
+
+        `look_at` is optional and relative to the camera's forward direction
+        (0 = straight ahead, negative = left). Without it the head stays where
+        it is: turning back to 0 every time would spin the person out of frame.
+        """
+        now = time.monotonic()
+        if now - said_at["when"] < SPEAK_DEBOUNCE:
+            return "这一轮已经说过话了，不要再调用工具，直接结束本轮。"
+        said_at["when"] = now
+
+        steps: list[str] = []
+        if look_at is not None:
+            steps.append(neck.look(int(look_at)))
+            if config.servo_cmd:
+                # The servo needs time to physically arrive; talking over the
+                # whirr is the difference between a robot and a machine.
+                time.sleep(SERVO_SETTLE)
+        steps.append(voice.say(str(text)))
+        return "；".join(steps) + "（本轮完成，不要再调用工具）"
+
     ctx.add_tool(
         name="speak",
-        description="说一句简短的话。只在真的值得开口时调用；没有内容就不调。",
+        description=(
+            "说一句简短的话。只在真的值得开口时调用；没有内容就不调。"
+            "如果要看着某个方向说（比如人在画面左边），用 look_at 一次做完。"
+        ),
         parameters={
             "type": "object",
-            "properties": {"text": {"type": "string", "description": "要说出口的那一句"}},
+            "properties": {
+                "text": {"type": "string", "description": "要说出口的那一句"},
+                "look_at": {
+                    "type": "integer",
+                    "description": "说话前先把头转到这个角度（-90..90，0 是正前方，不填就不动）",
+                },
+            },
             "required": ["text"],
         },
-        fn=voice.say,
+        fn=speak_and_face,
     )
 
     ctx.add_tool(
@@ -67,7 +113,9 @@ def register(ctx) -> None:
             "properties": {"reason": {"type": "string", "description": "为什么保持安静，一句话"}},
             "required": [],
         },
-        fn=lambda reason="": "保持安静" + (f"（{reason}）" if reason else ""),
+        fn=lambda reason="": (
+            "保持安静" + (f"（{reason}）" if reason else "") + "（本轮完成，不要再调用工具）"
+        ),
     )
 
     ctx.add_skill(
@@ -76,5 +124,9 @@ def register(ctx) -> None:
         body="# 机器人的分寸\n\n"
              "1. 一次只做一件事，然后停下。\n"
              "2. 不值得开口就说 wait，不要为了说话而说话。\n"
-             "3. 不描述画面，不解释自己，只说该说的那一句。\n",
+             "3. 不描述画面，不解释自己，只说该说的那一句。\n"
+             "4. 要看着某个方向说话，用 speak 的 look_at 一次做完，"
+             "不要先 look 再 speak——模型经常记得说、忘了转。\n"
+             "5. 调用一次 speak 或 wait 之后，这一轮就结束了："
+             "不要再调用任何工具，直接停下。\n",
     )
