@@ -5297,5 +5297,51 @@ class TestDeviceEars(unittest.TestCase):
         self.assertTrue(any("ffmpeg" in note for note in backend.notes))
 
 
+class TestDeviceNotifications(unittest.TestCase):
+    """手机锁屏时唯一看得见的通道：通知。"""
+
+    def test_the_body_goes_through_stdin_not_the_command_line(self) -> None:
+        """把话塞进命令行，引号会打架；stdin 怎么都安全。"""
+        import sys
+
+        from ppcat.device import DeviceConfig, notify
+
+        root = _tmpdir()
+        script = root / "note.py"
+        script.write_text(
+            "import sys, pathlib\n"
+            "pathlib.Path(sys.argv[2]).write_text(sys.argv[1] + chr(10) + sys.stdin.read())\n",
+            encoding="utf-8",
+        )
+        out = root / "got.txt"
+        config = DeviceConfig(
+            workspace=root,
+            frames_dir=root / "f",
+            notify_cmd=f'"{sys.executable}" "{script}" "{{title}}" "{out}"',
+        )
+        notify(config, "它说", '他说"有人来了"')
+        written = out.read_text(encoding="utf-8")
+        self.assertIn("它说", written)
+        self.assertIn('他说"有人来了"', written, "带引号的内容要原样到达")
+
+    def test_no_notifier_configured_is_silent(self) -> None:
+        from ppcat.device import DeviceConfig, notify
+
+        root = _tmpdir()
+        notify(DeviceConfig(workspace=root, frames_dir=root / "f"), "x", "y")  # 不抛就行
+
+    def test_termux_notification_is_detected(self) -> None:
+        from ppcat.device import detect_backends
+
+        available = {"termux-notification"}
+
+        def find(name):
+            return "/x/" + name if name in available else None
+
+        backend = detect_backends(which=find, env={"PREFIX": "/data/data/com.termux/files/usr"})
+        self.assertIn("termux-notification", backend.notify)
+        self.assertIn("弹一条", backend.describe())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

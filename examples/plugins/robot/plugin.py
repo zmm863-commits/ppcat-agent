@@ -41,6 +41,7 @@ def register(ctx) -> None:
         frames_dir=workspace / ".ppcat" / "frames",
         speak_cmd=os.environ.get("PPCAT_SPEAK_CMD", ""),
         servo_cmd=os.environ.get("PPCAT_SERVO_CMD", ""),
+        notify_cmd=os.environ.get("PPCAT_NOTIFY_CMD", ""),
     )
     voice = Voice(config)
     neck = Neck(config)

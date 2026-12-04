@@ -67,6 +67,7 @@ class Backend:
     speak: str = ""
     servo: str = ""
     mic: str = ""
+    notify: str = ""
     notes: list[str] = field(default_factory=list)
 
     def describe(self) -> str:
@@ -75,6 +76,7 @@ class Backend:
         lines.append(f"[device] 说话 {'只写日志（没找到 TTS）' if not self.speak else self.speak}")
         lines.append(f"[device] 转头 {'模拟' if not self.servo else self.servo}")
         lines.append(f"[device] 听声音 {'没接麦克风' if not self.mic else self.mic}")
+        lines.append(f"[device] 通知 {'没有' if not self.notify else '说话时会弹一条'}")
         lines += [f"[device] 提示 {note}" for note in self.notes]
         return "\n".join(lines)
 
@@ -90,6 +92,10 @@ CAMERA_CANDIDATES = (
     ("libcamera-still", "libcamera-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
     ("imagesnap", "imagesnap -q {out}"),
     ("fswebcam", "fswebcam -q --no-banner -r 640x480 {out}"),
+)
+NOTIFY_CANDIDATES = (
+    # 手机锁屏时唯一看得见的通道。正文从 stdin 进，避免把话塞进命令行引号。
+    ("termux-notification", "termux-notification --id ppcat-device --title {title}"),
 )
 MIC_CANDIDATES = (
     # 2 秒、16k、单声道：够判断"有没有动静"，又不至于每轮等太久
@@ -157,6 +163,10 @@ def detect_backends(
         if find(name):
             backend.mic = command
             break
+    for name, command in NOTIFY_CANDIDATES:
+        if find(name):
+            backend.notify = command
+            break
 
     if platform == "termux":
         if not backend.camera or not backend.speak:
@@ -198,6 +208,7 @@ class DeviceConfig:
     speak_cmd: str = ""
     servo_cmd: str = ""
     mic_cmd: str = ""
+    notify_cmd: str = ""
     # Below this, a room is "quiet". RMS of ordinary speech at arm's length
     # lands around 0.05-0.15; a fan or air conditioner sits under 0.01.
     loudness: float = 0.05
@@ -246,10 +257,12 @@ def changed(previous: bytes | None, current: bytes, threshold: float) -> bool:
     return (1 - same / span) >= threshold
 
 
-def _run(cmd: str, timeout: float = 20.0) -> tuple[int, str]:
+def _run(cmd: str, timeout: float = 20.0, stdin_text: str | None = None) -> tuple[int, str]:
     """Run one hardware command. Missing commands are a report, not a crash."""
     try:
-        done = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=timeout, input=stdin_text
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, f"{type(exc).__name__}: {exc}"
     return done.returncode, (done.stdout or "") + (done.stderr or "")
@@ -381,6 +394,17 @@ class Ear:
         return wav_loudness(target), target
 
 
+def notify(config: "DeviceConfig", title: str, body: str) -> None:
+    """Put a line on the phone's screen. Silently does nothing when unavailable.
+
+    This is the only channel that reaches a locked phone. Everything else the
+    device says goes to stderr, which nobody is looking at.
+    """
+    if not config.notify_cmd:
+        return
+    _run(config.notify_cmd.replace("{title}", title), timeout=10.0, stdin_text=body[:200])
+
+
 class Voice:
     """Speak, or write the sentence to the log when there is no speaker."""
 
@@ -393,6 +417,7 @@ class Voice:
         if not body:
             return "没有内容可说"
         self.spoken.append(body)
+        notify(self.config, "它说", body)
         command = self.config.speak_cmd
         if not command:
             return f"(模拟) 说：{body}"
@@ -484,6 +509,14 @@ def run_device(
     camera = Camera(config)
     ear = Ear(config)
     stats = DeviceStats()
+
+    def face(symbol: str, note: str = "") -> None:
+        """A one-line face on the terminal, so a running device looks alive."""
+        line = f"{symbol} 第 {stats.frames} 帧 · 触发 {stats.triggers} · 听到 {stats.heard}"
+        if note:
+            line += f" · {note}"
+        sys.stderr.write("\r\033[K" + line)
+        sys.stderr.flush()
     previous: bytes | None = None
     last_spoke = -1e9
 
@@ -506,6 +539,7 @@ def run_device(
 
         picture_changed = changed(previous, current, config.threshold)
         if picture_changed or loudness >= config.loudness:
+            face("(⊙_⊙)", "注意到变化")
             now = config.clock()
             if now - last_spoke >= config.cooldown:
                 stats.triggers += 1
@@ -517,7 +551,8 @@ def run_device(
                     why = "画面变了"
                 else:
                     why = f"有声音（{loudness:.2f}）"
-                say(f"[device]    信号：{why}")
+                say(f"\n[device]    信号：{why}")
+                notify(config, "它有动静了", f"第 {stats.triggers} 次 · {why}")
                 try:
                     agent.log.append(
                         "user.message",
@@ -537,12 +572,15 @@ def run_device(
                     stats.errors += 1
                     say(f"[device] 这一轮失败：{type(exc).__name__}: {exc}")
                 last_spoke = now
+                said = recent_speech(agent)
+                face("(◕‿◕)♪" if said else "(－_－)", said[-1][:16] if said else "看过，没说话")
             else:
-                say("[device] 有变化，但还在冷却期")
+                say("\n[device] 有变化，但还在冷却期")
+                face("(－_－)", "冷却中")
         previous = current
 
         if config.turns and stats.triggers >= config.turns:
-            say(f"[device] 完成 {stats.triggers} 次触发，退出")
+            say(f"\n[device] 完成 {stats.triggers} 次触发，退出")
             return stats
         if config.max_frames and stats.frames >= config.max_frames:
             say(f"[device] 看满 {stats.frames} 帧，退出")

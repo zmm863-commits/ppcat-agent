@@ -713,6 +713,8 @@ def cmd_device(args: argparse.Namespace) -> int:
         args.camera = args.camera or backend.camera
         args.speak = args.speak or backend.speak
         args.servo = args.servo or backend.servo
+        if backend.notify:
+            os.environ.setdefault("PPCAT_NOTIFY_CMD", backend.notify)
 
     # The action layer is a plugin, and plugins read the environment. Passing
     # --speak without exporting it meant the model's speak tool still used the
@@ -737,6 +739,7 @@ def cmd_device(args: argparse.Namespace) -> int:
         speak_cmd=args.speak,
         servo_cmd=args.servo,
         mic_cmd=args.mic,
+        notify_cmd=os.environ.get("PPCAT_NOTIFY_CMD", ""),
         loudness=args.loudness,
         turns=args.turns,
     )
