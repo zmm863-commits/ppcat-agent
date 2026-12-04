@@ -115,6 +115,21 @@ ppcat device \
 
 历史是从日志里读回来的（不是内存变量），所以进程重启、手机重启之后它仍然记得上一句说过什么。
 
+## 四点半多、把模型密钥放好
+
+手机不会替你记住密钥，每次开新会话都要重新加载。写一个文件：
+
+```bash
+echo 'export AGNES_API_KEY=sk-你的key' > ~/ppcat-agent/.ppcat-key
+source ~/ppcat-agent/.ppcat-key
+```
+
+**必须带 `export`**——只写 `AGNES_API_KEY=sk-...` 的话，`source` 之后 shell 里能
+`echo` 出来，但 Python 子进程读不到，模型会报 `HTTP 401 未提供令牌`。这个坑很隐蔽：
+变量看着是有的，只是没进环境。
+
+密钥是明文的，介意就每次手动 `export` 一遍（不会落盘）。
+
 ## 五、手机版的三个真相
 
 **1. 息屏后相机可能不可用。** 看机型：有的系统允许后台调用 Camera2，有的直接拒绝。
@@ -141,6 +156,8 @@ ppcat device \
 | `ppcat: command not found` | 没有装，或用的是 `python3 -m ppcat.cli` | 用完整命令 |
 | 舵机不动 | IP 变了、ESP32 没通电、不在同一个 WiFi | `python3 scripts/servo-tcp.py 30 --host <IP>` 单独试 |
 | 手机重启后要重来 | 唤醒锁和进程都不在了 | 把启动命令写进 `~/.bashrc`，或装 Termux:Boot（同样来自 F-Droid） |
+| `HTTP 401 未提供令牌` | `.ppcat-key` 里少了 `export` | 改成 `export AGNES_API_KEY=...`，重新 `source` |
+| `ffmpeg: cannot locate symbol` | Termux 包版本不一致 | `pkg upgrade -y libc++`（遇到配置冲突一路按 N 保留你改过的源） |
 
 ## 七、和树莓派版的差别
 
