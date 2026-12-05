@@ -45,8 +45,8 @@ from typing import Any, Callable
 # walking past does not. 8% was picked by looking at two frames of the same
 # empty room versus the same room with a chair moved.
 DEFAULT_THRESHOLD = 0.08
-DEFAULT_INTERVAL = 5.0
-DEFAULT_COOLDOWN = 30.0
+DEFAULT_INTERVAL = 2.0
+DEFAULT_COOLDOWN = 12.0
 
 DEVICE_PERSONA = (
     "你是一个桌面机器人的大脑，坐在一个能看到前方的小盒子里。"
@@ -102,7 +102,7 @@ NOTIFY_CANDIDATES = (
 )
 MIC_CANDIDATES = (
     # 2 秒、16k、单声道：够判断"有没有动静"，又不至于每轮等太久
-    ("termux-microphone-record", "termux-microphone-record -f {out} -l 2 -r 16000 -c"),
+    ("termux-microphone-record", "termux-microphone-record -f {out} -l 1 -r 16000 -c"),
 )
 SPEAK_CANDIDATES = (
     ("termux-tts-speak", "termux-tts-speak {text}"),
@@ -154,10 +154,10 @@ def detect_backends(
     if backend.camera.startswith("(termux-camera-photo") and find("ffmpeg"):
         backend.camera = (
             f"{backend.camera} && "
-            "ffmpeg -y -loglevel error -i {out} -vf scale=640:-1 {out}.small.jpg && "
+            "ffmpeg -y -loglevel error -i {out} -vf scale=480:-1 {out}.small.jpg && "
             "mv -f {out}.small.jpg {out}"
         )
-        backend.notes.append("照片会被 ffmpeg 缩到 640 宽（原图约 2.4 MB）")
+        backend.notes.append("照片会被 ffmpeg 缩到 480 宽（原图约 2.4 MB）")
     for name, command in SPEAK_CANDIDATES:
         if find(name):
             backend.speak = command
@@ -557,13 +557,15 @@ def run_device(
         except OSError:
             current = b""
 
+        picture_changed = changed(previous, current, config.threshold)
+
+        # 录一秒加处理要几百毫秒，而画面已经变了的时候听声音毫无意义——
+        # 它迟一步响应，用户就是"这孩子反应慢"。所以声音只在画面没动时听。
         loudness = 0.0
-        if config.mic_cmd:
+        if config.mic_cmd and not picture_changed:
             loudness, _ = ear.listen()
             if loudness >= config.loudness:
                 stats.heard += 1
-
-        picture_changed = changed(previous, current, config.threshold)
         if picture_changed or loudness >= config.loudness:
             face("(⊙_⊙)", "注意到变化")
             # 让眼睛看向"有动静的那一边"。算不出来就不动——乱瞟比不看更像坏了。

@@ -844,7 +844,8 @@ def cmd_device(args: argparse.Namespace) -> int:
             face_server.shutdown()
     log.close()
     print(
-        f"[device] 看了 {stats.frames} 帧，触发 {stats.triggers} 次，失败 {stats.errors} 次",
+        f"[device] 看了 {stats.frames} 帧，触发 {stats.triggers} 次，失败 {stats.errors} 次"
+        + (f"，最慢一轮 {stats.slowest:.1f}s" if getattr(stats, "slowest", 0) else ""),
         file=sys.stderr,
     )
     print(f"[log] {log_path}", file=sys.stderr)

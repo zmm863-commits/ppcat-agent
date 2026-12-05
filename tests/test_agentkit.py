@@ -5210,7 +5210,14 @@ class TestDeviceEars(unittest.TestCase):
         self.assertEqual(wav_loudness(broken), 0.0)
 
     def test_a_sound_alone_can_trigger_a_turn(self) -> None:
-        from ppcat.device import DeviceConfig, run_device
+        """画面没变、只有声音，也要跑一轮。
+
+        循环现在的顺序是"先比画面，变了就不再录音"——录音要几百毫秒，
+        画面已经变了的时候听声音没意义。所以这条用例必须让画面静止。
+        """
+        from unittest import mock
+
+        from ppcat import device as dev
 
         root = _tmpdir()
         said: list[dict] = []
@@ -5221,27 +5228,36 @@ class TestDeviceEars(unittest.TestCase):
 
                 self.log = SessionLog.create(root / "dev.jsonl", "sys", "demo")
 
-            def run(self, message=None):
+            def run(self, message=None) -> None:
                 said.append(dict(self.log.events[-1].data))
-                return None
 
-        # 画面完全不变（相机返回同一张图），但麦克风一直很响
-        config = DeviceConfig(
+        still = root / "still.png"
+        still.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 200)
+        frozen = dev.Frame(still, still.stat().st_size, "fixed")
+
+        def never_moves(self):  # noqa: ANN001 - test double
+            return frozen
+
+        config = dev.DeviceConfig(
             workspace=root,
             frames_dir=root / "frames",
             interval=0.0,
             cooldown=0.0,
-            turns=1,
+            turns=2,          # 第一帧画面"变了"，第二帧只有声音
             sleep=lambda _: None,
-            mic_cmd=f'"{sys.executable}" -c "import wave,array,sys;'
-                    f"w=wave.open(sys.argv[1],'wb');w.setnchannels(1);w.setsampwidth(2);"
-                    f"w.setframerate(16000);w.writeframes(array.array('h',[9000,-9000]*8000).tobytes());"
-                    f'w.close()" {{out}}',
+            mic_cmd=(
+                f'"{sys.executable}" -c "import wave,array,sys;'
+                "w=wave.open(sys.argv[1],'wb');w.setnchannels(1);w.setsampwidth(2);"
+                "w.setframerate(16000);w.writeframes(array.array('h',[9000,-9000]*8000).tobytes());"
+                'w.close()" {out}'
+            ),
         )
-        stats = run_device(FakeAgent(), config)
-        self.assertEqual(stats.triggers, 1)
-        self.assertEqual(stats.heard, 1)
-        self.assertIn("声音", said[0]["text"])
+        with mock.patch.object(dev.Camera, "capture", never_moves):
+            stats = dev.run_device(FakeAgent(), config)
+
+        self.assertEqual(stats.triggers, 2)
+        self.assertEqual(stats.heard, 1, "第二帧该是被声音叫醒的")
+        self.assertIn("声音", said[-1]["text"])
 
     def test_it_is_told_what_it_already_said(self) -> None:
         from ppcat.device import recent_speech
@@ -5282,8 +5298,8 @@ class TestDeviceEars(unittest.TestCase):
             return "/x/" + name if name in available else None
 
         backend = detect_backends(which=find, env={"PREFIX": "/data/data/com.termux/files/usr"})
-        self.assertIn("scale=640", backend.camera)
-        self.assertTrue(any("640" in note for note in backend.notes))
+        self.assertIn("scale=480", backend.camera)
+        self.assertTrue(any("480" in note for note in backend.notes))
         self.assertTrue(backend.camera.startswith("("), "前置回退要带括号，否则 || 会吃掉 &&")
         self.assertIn("-c 1", backend.camera)
 
