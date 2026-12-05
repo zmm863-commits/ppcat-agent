@@ -5310,19 +5310,19 @@ class TestDeviceNotifications(unittest.TestCase):
         script = root / "note.py"
         script.write_text(
             "import sys, pathlib\n"
-            "pathlib.Path(sys.argv[2]).write_text(sys.argv[1] + chr(10) + sys.stdin.read())\n",
+            "pathlib.Path(r'" + str(root / "got.txt") + "').write_text(sys.stdin.read(), encoding='utf-8')\n",
             encoding="utf-8",
         )
-        out = root / "got.txt"
         config = DeviceConfig(
             workspace=root,
             frames_dir=root / "f",
-            notify_cmd=f'"{sys.executable}" "{script}" "{{title}}" "{out}"',
+            notify_cmd=f'"{sys.executable}" "{script}"',
         )
         notify(config, "它说", '他说"有人来了"')
-        written = out.read_text(encoding="utf-8")
+        written = (root / "got.txt").read_text(encoding="utf-8")
         self.assertIn("它说", written)
         self.assertIn('他说"有人来了"', written, "带引号的内容要原样到达")
+        self.assertNotIn(str(sys.executable), written)
 
     def test_no_notifier_configured_is_silent(self) -> None:
         from ppcat.device import DeviceConfig, notify

@@ -94,8 +94,9 @@ CAMERA_CANDIDATES = (
     ("fswebcam", "fswebcam -q --no-banner -r 640x480 {out}"),
 )
 NOTIFY_CANDIDATES = (
-    # 手机锁屏时唯一看得见的通道。正文从 stdin 进，避免把话塞进命令行引号。
-    ("termux-notification", "termux-notification --id ppcat-device --title {title}"),
+    # 手机锁屏时唯一看得见的通道。命令行里只放 ASCII：Windows 的 cmd.exe 用
+    # ANSI 代码页传中文参数会乱码，而 stdin 是二进制通道，怎么说都对。
+    ("termux-notification", "termux-notification --id ppcat-device --title ppcat"),
 )
 MIC_CANDIDATES = (
     # 2 秒、16k、单声道：够判断"有没有动静"，又不至于每轮等太久
@@ -411,7 +412,8 @@ def notify(config: "DeviceConfig", title: str, body: str) -> None:
     """
     if not config.notify_cmd:
         return
-    _run(config.notify_cmd.replace("{title}", title), timeout=10.0, stdin_text=body[:200])
+    text = f"{title}：{body}" if body else title
+    _run(config.notify_cmd, timeout=10.0, stdin_text=text[:200])
 
 
 class Voice:
