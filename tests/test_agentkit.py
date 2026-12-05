@@ -5717,3 +5717,91 @@ class TestFaceFrame(unittest.TestCase):
         self.assertEqual(caught.exception.code, 404)
 
 
+class TestTalkingToIt(unittest.TestCase):
+    """跟它说话：打字进来、排队、下一轮处理。"""
+
+    def test_typed_text_is_queued_in_order(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        face.typed("第一句")
+        face.typed("第二句")
+        self.assertEqual(face.take_typed(), "第一句")
+        self.assertEqual(face.take_typed(), "第二句")
+        self.assertEqual(face.take_typed(), "", "取空了要返回空串，不是 None")
+
+    def test_empty_input_is_dropped(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        face.typed("   ")
+        face.typed("")
+        self.assertEqual(face.take_typed(), "")
+
+    def test_a_very_long_message_is_clipped(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        face.typed("长" * 900)
+        self.assertLessEqual(len(face.take_typed()), 400)
+
+    def test_the_say_route_accepts_a_message(self) -> None:
+        import json
+        import threading
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        face = Face()
+        server = serve(face, port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/say",
+            data=json.dumps({"text": "你好，你在看什么"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(json.loads(response.read())["ok"], True)
+        self.assertEqual(face.take_typed(), "你好，你在看什么")
+
+    def test_the_device_answers_what_you_typed(self) -> None:
+        from ppcat.device import DeviceConfig, run_device
+        from ppcat.face import Face
+
+        root = _tmpdir()
+        face = Face()
+        face.typed("你在看什么")
+        seen: list[str] = []
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "d.jsonl", "sys", "demo")
+
+            def run(self, message=None) -> None:
+                seen.append(str(self.log.events[-1].data.get("text") or ""))
+
+        config = DeviceConfig(
+            workspace=root, frames_dir=root / "f", interval=0.0, cooldown=0.0,
+            turns=1, sleep=lambda _: None, face_state=face,
+        )
+        stats = run_device(FakeAgent(), config)
+        self.assertEqual(stats.typed, 1)
+        self.assertEqual(seen, ["你在看什么"], "打字要说进对话里，不是拍照")
+
+    def test_the_page_has_a_mic_button_and_a_text_box(self) -> None:
+        from ppcat.face import PAGE
+
+        self.assertIn('id="sayin"', PAGE)
+        self.assertIn('id="mic"', PAGE)
+        self.assertIn("webkitSpeechRecognition", PAGE, "语音走浏览器自带识别，不要 key")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

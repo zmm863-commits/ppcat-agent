@@ -471,6 +471,7 @@ class DeviceStats:
     triggers: int = 0
     spoken: list[str] = field(default_factory=list)
     heard: int = 0
+    typed: int = 0
     errors: int = 0
 
 
@@ -550,6 +551,33 @@ def run_device(
         if stop is not None and stop():
             say("[device] 收到停止信号")
             return stats
+
+        # 有人在对框里打字：这是他在跟我说话，比"画面变了"更要紧。
+        typed = face_state.take_typed() if face_state is not None else ""
+        if typed:
+            stats.typed += 1
+            say(f"\n[device] 你说：{typed}")
+            notify(config, "你说了", typed)
+            express("notice", typed)
+            started = config.clock()
+            try:
+                agent.log.append("user.message", {"text": typed}, durable=True)
+                agent.run(None)
+            except Exception as exc:  # noqa: BLE001 - 一句话失败不该让设备停
+                stats.errors += 1
+                say(f"[device] 这一轮失败：{type(exc).__name__}: {exc}")
+            else:
+                said = recent_speech(agent)
+                if said:
+                    express("talk", said[-1])
+                else:
+                    express("quiet")
+                say(f"[device]    这一轮 {config.clock() - started:.1f}s")
+            if config.turns and stats.triggers + stats.typed >= config.turns:
+                say(f"\n[device] 完成 {stats.triggers + stats.typed} 轮，退出")
+                return stats
+            continue
+
         frame = camera.capture()
         stats.frames += 1
         if face_state is not None:

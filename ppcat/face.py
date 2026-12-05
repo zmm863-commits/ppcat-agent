@@ -40,6 +40,7 @@ class Face:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._typed: list[str] = []
         self._state: dict[str, Any] = {
             "face": "idle",
             "text": "",
@@ -67,6 +68,19 @@ class Face:
                 if key in ("seen", "spoke"):
                     self._state[key] = int(value)
             self._state["since"] = time.time()
+
+    def typed(self, text: str) -> None:
+        """用户在对框里打了字。排队，下一轮优先处理。"""
+        body = " ".join(str(text).split())[:400]
+        if not body:
+            return
+        with self._lock:
+            self._typed.append(body)
+
+    def take_typed(self) -> str:
+        """取走一条用户输入。没有就返回空串。"""
+        with self._lock:
+            return self._typed.pop(0) if self._typed else ""
 
     def see(self, frame: Any) -> None:
         """记住最近一帧的位置，好让 /frame 把它吐出来。
@@ -237,9 +251,29 @@ PAGE = """<!doctype html>
   body.happy .caption { color: #ffd9a0; }
 
   .foot {
-    position: fixed; bottom: 3vh; font-size: 2.8vmin; letter-spacing: .18em;
+    position: fixed; bottom: 1.4vh; font-size: 2.6vmin; letter-spacing: .18em;
     color: #2f4a55; text-transform: uppercase;
   }
+  .say {
+    position: fixed; left: 0; right: 0; bottom: 6vh; display: flex; gap: 2vmin;
+    padding: 0 4vw; transition: opacity .4s ease;
+  }
+  .say input {
+    flex: 1; min-width: 0; padding: 2.4vmin 3vmin; border-radius: 14vmin;
+    border: 1px solid rgba(110,231,255,.35); background: rgba(14,26,34,.85);
+    color: #dff4ff; font-size: 4.2vmin; outline: none;
+  }
+  .say input::placeholder { color: #4a6b78; }
+  .say button {
+    padding: 0 5vmin; border-radius: 14vmin; border: none; font-size: 4.2vmin;
+    background: var(--glow); color: #06222b; font-weight: 600;
+  }
+  #mic {
+    padding: 0 3.4vmin; background: rgba(14,26,34,.85);
+    border: 1px solid rgba(110,231,255,.35); color: #dff4ff; font-size: 5vmin;
+  }
+  #mic.listening { background: var(--warm); color: #2a1c00; }
+  body.happy .say input, body.happy .say button { opacity: .35; }
 </style>
 </head>
 <body class="idle">
@@ -248,6 +282,11 @@ PAGE = """<!doctype html>
     <div class="mouth" id="mouth"></div>
   </div>
   <div class="caption" id="cap"></div>
+  <div class="say">
+    <button id="mic" title="按住说话" style="display:none">🎤</button>
+    <input id="sayin" type="text" placeholder="跟它说句话…" autocomplete="off">
+    <button id="saygo">说</button>
+  </div>
   <div class="foot" id="foot">ppcat</div>
 <script>
   const cap = document.getElementById('cap');
@@ -289,7 +328,66 @@ PAGE = """<!doctype html>
     setTimeout(tick, 600);
   }
 
-  document.body.addEventListener('click', () => {
+  async function send() {
+    const input = document.getElementById('sayin');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    paint('notice', text);
+    try {
+      await fetch('/say', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+    } catch (e) { foot.textContent = 'ppcat · offline'; }
+  }
+  document.getElementById('saygo').addEventListener('click', (event) => {
+    event.stopPropagation();
+    send();
+  });
+  document.getElementById('sayin').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.stopPropagation(); send(); }
+    event.stopPropagation();
+  });
+  document.getElementById('sayin').addEventListener('click', (event) => event.stopPropagation());
+
+  // 语音输入：用浏览器自带的识别（Chrome 的 Web Speech API），不花钱、不要 key。
+  // 浏览器不支持就把按钮藏起来——打字永远是保底。
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const mic = document.getElementById('mic');
+  if (SR) {
+    mic.style.display = 'block';
+    let hearing = false;
+    mic.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      if (hearing) return;
+      hearing = true;
+      mic.classList.add('listening');
+      paint('notice', '（在听…）');
+      const rec = new SR();
+      rec.lang = 'zh-CN';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = (e) => {
+        const text = e.results[0][0].transcript;
+        const input = document.getElementById('sayin');
+        input.value = text;
+        send();
+      };
+      rec.onerror = (e) => {
+        foot.textContent = 'ppcat · 没听清（' + (e.error || 'error') + '）';
+      };
+      rec.onend = () => {
+        hearing = false;
+        mic.classList.remove('listening');
+      };
+      try { rec.start(); } catch (err) { hearing = false; mic.classList.remove('listening'); }
+    });
+  }
+
+  // 点空白处 = 摸头 + 全屏；点到输入框这些就不算
+  document.body.addEventListener('click', (event) => {
+    if (event.target.closest('.say')) return;
     petUntil = Date.now() + 2500;
     paint('happy', '（蹭了一下）');
     const el = document.documentElement;
@@ -345,6 +443,27 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server naming
+        if self.path.split("?")[0] != "/say":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(min(length, 4096)) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+            text = str(payload.get("text") or "")
+        except (ValueError, AttributeError):
+            text = ""
+        self.face.typed(text)
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, fmt: str, *args: Any) -> None:  # keep the terminal readable
         return
