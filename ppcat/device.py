@@ -87,7 +87,9 @@ class Backend:
 CAMERA_CANDIDATES = (
     # Termux 的相机没有分辨率参数，拍出来就是全分辨率（实测 2.4 MB 一张）。
     # 这会让每次触发都上传几 MB，所以提示里明说，见 Termux 分支的 notes。
-    ("termux-camera-photo", "termux-camera-photo -c 0 {out}"),
+    # 前置（camera 1）优先：脸和屏幕在同一侧，"它看着你"才成立。
+    # 有些机型没有前置或权限不全，所以回退到后置（camera 0）。
+    ("termux-camera-photo", "(termux-camera-photo -c 1 {out} || termux-camera-photo -c 0 {out})"),
     ("rpicam-still", "rpicam-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
     ("libcamera-still", "libcamera-still -o {out} --width 640 --height 480 -t 200 --nopreview"),
     ("imagesnap", "imagesnap -q {out}"),
@@ -149,9 +151,9 @@ def detect_backends(
     # A phone camera has no resolution flag: one frame is ~2.4 MB, and every
     # trigger ships it to the model. ffmpeg is a 40 MB install but cuts that by
     # ~50x, which decides whether this is usable on a phone.
-    if backend.camera.startswith("termux-camera-photo") and find("ffmpeg"):
+    if backend.camera.startswith("(termux-camera-photo") and find("ffmpeg"):
         backend.camera = (
-            "termux-camera-photo -c 0 {out} && "
+            f"{backend.camera} && "
             "ffmpeg -y -loglevel error -i {out} -vf scale=640:-1 {out}.small.jpg && "
             "mv -f {out}.small.jpg {out}"
         )
@@ -170,6 +172,8 @@ def detect_backends(
             break
 
     if platform == "termux":
+        if backend.camera:
+            backend.notes.append("用前置摄像头（camera 1），拍不到时自动退回后置")
         if not backend.camera or not backend.speak:
             backend.notes.append(
                 "Termux 要先装 Termux:API 这个 App，再 pkg install termux-api，"
@@ -177,7 +181,7 @@ def detect_backends(
             )
         backend.notes.append("手机后台会被系统杀掉：先跑 termux-wake-lock，或者用 tmux 挂着")
         backend.notes.append("相机要存储权限：termux-setup-storage")
-        if backend.camera == "termux-camera-photo -c 0 {out}":
+        if "(termux-camera-photo" in backend.camera and "ffmpeg" not in backend.camera:
             # Only when ffmpeg is missing: with it the command already shrinks.
             backend.notes.append(
                 "手机相机拍的是全分辨率（实测 2.4 MB/张），每次触发都要上传；"

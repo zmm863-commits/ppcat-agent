@@ -180,11 +180,26 @@ adb shell pm grant com.termux.api android.permission.RECORD_AUDIO
 终端日志是给修程序的人看的。想跟它相处，屏幕得是一张脸。
 
 ```bash
-sh face.sh     # 里面是下面这条
-python3 -m ppcat.cli device --face-port 8790 ... 
+python3 -m ppcat.cli device --face-port 8790
 ```
 
-然后手机上打开 `http://127.0.0.1:8790/`，点一下屏幕全屏，就是它的脸。
+在 Termux 里跑这一条就行：它会**自己把浏览器打开到那张脸**，你不用输地址。
+浏览器起来后点一下屏幕全屏，Termux 退到后台继续跑。
+
+（不在手机上跑时，它会打印地址，自己用浏览器打开。）
+
+### 摄像头用前置
+
+`termux-camera-photo -c 1` 是前置，`-c 0` 是后置。默认用**前置**，
+这样摄像头和屏幕在同一侧——"它看着你"这句话才成立。前置拍不到时自动退回后置。
+
+怎么确认自己的机器：
+
+```bash
+termux-camera-info | grep -E '(id|facing).:'
+#   "id": "0", "facing": "back",
+#   "id": "1", "facing": "front"
+```
 
 | 状态 | 脸长什么样 |
 |---|---|

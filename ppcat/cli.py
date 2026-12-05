@@ -696,6 +696,22 @@ def cmd_commit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _open_face(url: str) -> bool:
+    """在手机上把脸甩到屏幕上。不是安卓就返回 False，让调用方给出地址。"""
+    import os as _os
+
+    if "com.termux" not in _os.environ.get("PREFIX", ""):
+        return False
+    try:
+        done = subprocess.run(
+            ["am", "start", "-a", "android.intent.action.VIEW", "-d", url],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def cmd_device(args: argparse.Namespace) -> int:
     """The same agent, driven by a camera instead of a prompt.
 
@@ -763,9 +779,11 @@ def cmd_device(args: argparse.Namespace) -> int:
         else:
             config.face_state = state
             config.gaze_cmd = shutil.which("ffmpeg") or shutil.which("convert") or ""
+            url = f"http://127.0.0.1:{args.face_port}/"
+            opened = _open_face(url)
             print(
-                f"[face] 手机浏览器打开 http://127.0.0.1:{args.face_port}/ "
-                f"就是它的脸（点一下屏幕全屏）",
+                f"[face] 它的脸在 {url} "
+                + ("（已经帮你打开了，点一下屏幕全屏）" if opened else "（用手机浏览器打开这个地址）"),
                 file=sys.stderr,
             )
 

@@ -5131,7 +5131,8 @@ class TestTermuxRobot(unittest.TestCase):
         backend = detect_backends(
             which=find, env={"PREFIX": "/data/data/com.termux/files/usr"}
         )
-        self.assertEqual(backend.camera, "termux-camera-photo -c 0 {out}")
+        self.assertIn("termux-camera-photo -c 1 {out}", backend.camera, "前置优先")
+        self.assertIn("termux-camera-photo -c 0 {out}", backend.camera, "拍不到要能退回后置")
         self.assertEqual(backend.speak, "termux-tts-speak {text}")
 
     def test_missing_termux_api_is_explained_not_hidden(self) -> None:
@@ -5283,6 +5284,8 @@ class TestDeviceEars(unittest.TestCase):
         backend = detect_backends(which=find, env={"PREFIX": "/data/data/com.termux/files/usr"})
         self.assertIn("scale=640", backend.camera)
         self.assertTrue(any("640" in note for note in backend.notes))
+        self.assertTrue(backend.camera.startswith("("), "前置回退要带括号，否则 || 会吃掉 &&")
+        self.assertIn("-c 1", backend.camera)
 
     def test_without_ffmpeg_it_says_how_to_get_it(self) -> None:
         from ppcat.device import detect_backends
