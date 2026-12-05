@@ -5621,5 +5621,99 @@ class TestFaceFrame(unittest.TestCase):
         self.assertEqual(caught.exception.code, 404)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+class TestNoRepeatSentence(unittest.TestCase):
+    """同一个画面、同一句话，别说第二遍。
+
+    注意：speak 还有一道 3 秒防抖（同一轮内别重复开口）。测去重的时候
+    要把时钟推过去，否则拦下来的是防抖而不是去重。
+    """
+
+    def _plugin(self, root: Path):
+        import importlib.util
+
+        path = Path(__file__).resolve().parents[1] / "examples" / "plugins" / "robot" / "plugin.py"
+        spec = importlib.util.spec_from_file_location("ppcat_test_robot_dup", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        from ppcat.plugins import PluginContext
+        from ppcat.skills import SkillRegistry
+        from ppcat.tools import ToolRegistry
+
+        ctx = PluginContext(tools=ToolRegistry(), skills=SkillRegistry(), workspace=root)
+        module.register(ctx)
+        module.SPEAK_DEBOUNCE = 0.0     # 这条用例测去重，不测防抖
+        return ctx.tools, module
+
+    def _say(self, tools, text: str):
+        return tools.run(
+            [{"id": "1", "name": "speak", "arguments": {"text": text}}]
+        )[0]
+
+    def test_the_same_sentence_is_refused_the_second_time(self) -> None:
+        root = _tmpdir()
+        tools, _module = self._plugin(root)
+        first = self._say(tools, "拿着什么文件，给我看看？")
+        self.assertIn("说：", first.content)
+
+        second = self._say(tools, "拿着什么文件？给我看看")
+        self.assertIn("刚说过了", second.content)
+
+    def test_a_different_sentence_still_gets_through(self) -> None:
+        import time as _time
+
+        root = _tmpdir()
+        tools, _module = self._plugin(root)
+        self._say(tools, "有人来了")
+        _time.sleep(3.2)              # 真实地等过防抖窗口，别用 patch 糊弄
+        out = self._say(tools, "今天天气不错")
+        self.assertIn("说：", out.content)
+
+    def test_punctuation_does_not_make_it_a_new_sentence(self) -> None:
+        root = _tmpdir()
+        tools, _module = self._plugin(root)
+        self._say(tools, "你好")
+        out = self._say(tools, "你好！")
+        self.assertIn("刚说过了", out.content)
+
+
+class TestFaceFrame(unittest.TestCase):
+    """`/frame` —— 它眼里的世界。"""
+
+    def test_the_frame_route_serves_what_it_saw(self) -> None:
+        import threading
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        root = _tmpdir()
+        picture = root / "seen.jpg"
+        picture.write_bytes(b"\xff\xd8fake-jpeg\xff\xd9")
+        face = Face()
+        face.see(picture)
+        server = serve(face, port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/frame", timeout=10) as response:
+            self.assertEqual(response.read(), b"\xff\xd8fake-jpeg\xff\xd9")
+
+    def test_no_frame_yet_is_a_404_not_an_empty_image(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        server = serve(Face(), port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/frame", timeout=10)
+        self.assertEqual(caught.exception.code, 404)
+
+

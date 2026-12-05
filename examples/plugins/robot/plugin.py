@@ -29,6 +29,24 @@ from pathlib import Path
 from ppcat.device import DeviceConfig, Neck, Voice
 
 # 舵机从收到角度到转到位大约 0.15-0.3 秒。说早了会像"声音先到、头后到"。
+def _same_sentence(a: str, b: str) -> bool:
+    """两句话算不算"同一句"。
+
+    只比完全相同太严——模型会把标点、语气词改一点再说一遍；
+    比相似度又要引入算法。取前 8 个字已经够用：真正不同的两句话，
+    前 8 个字很少撞在一起。
+    """
+    def bare(text: str) -> str:
+        return "".join(ch for ch in text if ch not in "，。！？、,.!?~～ \t\n「」“”\"'")
+
+    left, right = bare(a), bare(b)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return len(left) >= 8 and len(right) >= 8 and left[:8] == right[:8]
+
+
 SERVO_SETTLE = 0.25
 # 同一轮里两次开口的最小间隔。一轮通常几秒，3 秒足够区分"又说了一句"和"再说一遍"。
 SPEAK_DEBOUNCE = 3.0
@@ -49,6 +67,10 @@ def register(ctx) -> None:
     # 一段话说完之后，模型很容易再调一次工具"确认"，于是一轮用光所有步数。
     # 时间守卫是这里最简单有效的刹车：同一轮里重复开口只执行第一次。
     said_at = {"when": 0.0}
+    # 隔了几分钟又对同一个画面说同一句，就是"这孩子一直在念同一句话"。
+    # 提示词里已经写了"没新内容就别重复"，但它会重复；所以代码里再挡一道。
+    recent: list[str] = []
+    window = 6
 
     def speak_and_face(text: str, look_at: int | None = None) -> str:
         """转过去，再开口。
@@ -63,9 +85,17 @@ def register(ctx) -> None:
         it is: turning back to 0 every time would spin the person out of frame.
         """
         now = time.monotonic()
+        body = str(text).strip()
+
+        # 先去重再防抖：同一句话被重复是最显眼的问题，报错也最具体。
+        for previous in recent[-window:]:
+            if _same_sentence(previous, body):
+                return f"「{body}」刚说过了，这一轮不要再重复（本轮完成）"
+
         if now - said_at["when"] < SPEAK_DEBOUNCE:
             return "这一轮已经说过话了，不要再调用工具，直接结束本轮。"
         said_at["when"] = now
+        recent.append(body)
 
         steps: list[str] = []
         if look_at is not None:
