@@ -5522,5 +5522,47 @@ class TestDeviceCliSmoke(unittest.TestCase):
         self.assertIn("[device]", done.stderr)
 
 
+class TestOpenFace(unittest.TestCase):
+    """`_open_face` 在非 Termux 上立即返回，所以测试必须进 Termux 分支。
+
+    这里连着踩了两次同形状的坑：`--face-port` 分支少 import shutil，
+    `_open_face` 的 Termux 分支少 import subprocess。都是因为一半代码
+    被环境判断挡住了，本机永远跑不到。
+    """
+
+    def test_it_calls_am_on_termux(self) -> None:
+        from unittest import mock
+
+        from ppcat import cli
+
+        done = mock.Mock(returncode=0)
+        with mock.patch.dict("os.environ", {"PREFIX": "/data/data/com.termux/files/usr"}):
+            with mock.patch("ppcat.cli.subprocess.run", return_value=done) as run:
+                self.assertTrue(cli._open_face("http://127.0.0.1:8790/"))
+        self.assertTrue(run.called)
+        command = run.call_args[0][0]
+        self.assertEqual(command[0], "am")
+        self.assertIn("http://127.0.0.1:8790/", command)
+
+    def test_it_does_nothing_outside_termux(self) -> None:
+        from unittest import mock
+
+        from ppcat import cli
+
+        with mock.patch.dict("os.environ", {"PREFIX": "/usr"}, clear=False):
+            with mock.patch("ppcat.cli.subprocess.run") as run:
+                self.assertFalse(cli._open_face("http://127.0.0.1:8790/"))
+        self.assertFalse(run.called)
+
+    def test_a_broken_am_is_a_false_not_a_crash(self) -> None:
+        from unittest import mock
+
+        from ppcat import cli
+
+        with mock.patch.dict("os.environ", {"PREFIX": "/data/data/com.termux/files/usr"}):
+            with mock.patch("ppcat.cli.subprocess.run", side_effect=OSError("no am")):
+                self.assertFalse(cli._open_face("http://127.0.0.1:8790/"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
