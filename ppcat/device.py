@@ -221,6 +221,8 @@ class DeviceConfig:
     notify_cmd: str = ""
     # 屏幕上那个齿轮改的就是这个文件。None = 没有可改的（比如测试里）
     settings_path: Any = None
+    # 语音转文字。None = 没有识别服务，退回"只算响度"的老行为
+    asr: Any = None
     # Below this, a room is "quiet". RMS of ordinary speech at arm's length
     # lands around 0.05-0.15; a fan or air conditioner sits under 0.01.
     loudness: float = 0.05
@@ -492,6 +494,7 @@ class DeviceStats:
     triggers: int = 0
     spoken: list[str] = field(default_factory=list)
     heard: int = 0
+    understood: int = 0
     typed: int = 0
     errors: int = 0
 
@@ -541,7 +544,8 @@ CHATTY_LINES = {
 
 
 def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: float = 0.0,
-                    said: list[str] | None = None, chatty: int = 1) -> str:
+                    said: list[str] | None = None, chatty: int = 1,
+                    heard: str = "") -> str:
     """The prompt that turns one changed picture (and maybe a sound) into a turn."""
     signals: list[str] = []
     if picture_changed:
@@ -554,6 +558,8 @@ def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: flo
         "- 有人、有新东西、有明显动静（画面或声音）：用 speak 说一句，需要的话用 look 转过去",
         *CHATTY_LINES.get(int(chatty), CHATTY_LINES[1]),
     ]
+    if heard:
+        lines.insert(1, f"有人说了句话，你听见的是：「{heard}」。先回应这句话，再看画面。")
     if int(chatty) >= 1:
         lines.insert(2, "- 你是个爱说话的人，一句话讲得不冷淡、带点自己的看法")
     if said:
@@ -637,10 +643,17 @@ def run_device(
         # 录一秒加处理要几百毫秒，而画面已经变了的时候听声音毫无意义——
         # 它迟一步响应，用户就是"这孩子反应慢"。所以声音只在画面没动时听。
         loudness = 0.0
+        heard_text = ""
         if config.mic_cmd and not picture_changed:
-            loudness, _ = ear.listen()
+            loudness, wav = ear.listen()
             if loudness >= config.loudness:
                 stats.heard += 1
+                # 能识别就把听到的话也带上；识别不了就只算"有动静"。
+                if config.asr is not None and wav is not None:
+                    heard_text = str(config.asr.transcribe(wav) or "").strip()
+                    if heard_text:
+                        stats.understood += 1
+                        say(f"[device]    听清了：{heard_text}")
         if picture_changed or loudness >= config.loudness:
             face("(⊙_⊙)", "注意到变化")
             # 让眼睛看向"有动静的那一边"。算不出来就不动——乱瞟比不看更像坏了。
@@ -674,6 +687,7 @@ def run_device(
                                 loudness=loudness if loudness >= config.loudness else 0.0,
                                 said=recent_speech(agent),
                                 chatty=_chatty(config),
+                                heard=heard_text,
                             ),
                             "images": [str(frame.path)],
                         },

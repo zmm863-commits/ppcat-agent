@@ -5906,6 +5906,109 @@ class TestChatty(unittest.TestCase):
 
 
 
+class TestSpeechToText(unittest.TestCase):
+    """听懂它说了什么——缺了很久的那一环。"""
+
+    def _wav(self, path: Path, amplitude: int = 12000, seconds: float = 0.4):
+        import array
+        import wave
+
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            frames = array.array(
+                "h", [amplitude * (1 if i % 2 else -1) for i in range(int(16000 * seconds))]
+            )
+            handle.writeframes(frames.tobytes())
+        return path
+
+    def test_a_local_command_turns_audio_into_text(self) -> None:
+        from ppcat.asr import CommandASR
+
+        root = _tmpdir()
+        wav = self._wav(root / "a.wav")
+        self.assertEqual(CommandASR(command="echo 今天天气不错").transcribe(wav), "今天天气不错")
+
+    def test_a_broken_command_is_empty_text_not_an_exception(self) -> None:
+        from ppcat.asr import CommandASR
+
+        root = _tmpdir()
+        wav = self._wav(root / "a.wav")
+        self.assertEqual(CommandASR(command="exit 3").transcribe(wav), "")
+        self.assertEqual(CommandASR(command="no-such-binary-xyz {wav}").transcribe(wav), "")
+
+    def test_no_asr_keeps_the_old_behaviour(self) -> None:
+        from ppcat.asr import NullASR
+
+        root = _tmpdir()
+        self.assertEqual(NullASR().transcribe(root / "nothing.wav"), "")
+
+    def test_a_heard_sentence_reaches_the_prompt(self) -> None:
+        """画面没动、只有人说话：听到的那句话要进提示词。"""
+        from unittest import mock
+
+        from ppcat import device as dev
+        from ppcat.asr import CommandASR
+
+        root = _tmpdir()
+        seen: list[str] = []
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "d.jsonl", "sys", "demo")
+
+            def run(self, message=None) -> None:
+                seen.append(str(self.log.events[-1].data.get("text") or ""))
+
+        still = root / "still.png"
+        still.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 200)
+        frozen = dev.Frame(still, still.stat().st_size, "fixed")
+
+        def never_moves(self):  # noqa: ANN001 - test double
+            return frozen
+
+        config = dev.DeviceConfig(
+            workspace=root,
+            frames_dir=root / "frames",
+            interval=0.0,
+            cooldown=0.0,
+            turns=2,
+            sleep=lambda _: None,
+            asr=CommandASR(command="echo 你在看什么"),
+            mic_cmd=(
+                f'"{sys.executable}" -c "import wave,array,sys;'
+                "w=wave.open(sys.argv[1],'wb');w.setnchannels(1);w.setsampwidth(2);"
+                "w.setframerate(16000);w.writeframes(array.array('h',[12000,-12000]*6000).tobytes());"
+                'w.close()" {out}'
+            ),
+        )
+        with mock.patch.object(dev.Camera, "capture", never_moves):
+            stats = dev.run_device(FakeAgent(), config)
+
+        self.assertEqual(stats.understood, 1, "第二帧该听清一句话")
+        self.assertIn("你在看什么", seen[-1], "听到的话要进提示词")
+
+    def test_the_recognizer_is_built_from_arguments(self) -> None:
+        from argparse import Namespace
+
+        from ppcat.asr import CommandASR, NullASR, OpenAICompatASR, from_args
+
+        self.assertIsInstance(from_args(Namespace(asr="none")), NullASR)
+        self.assertIsInstance(
+            from_args(Namespace(asr="command", asr_cmd="echo x", asr_timeout=10)), CommandASR
+        )
+        remote = from_args(
+            Namespace(asr="openai", asr_model="whisper-1", asr_base_url="https://x/v1",
+                      asr_key_env="K", asr_language="zh")
+        )
+        self.assertIsInstance(remote, OpenAICompatASR)
+        self.assertEqual(remote.base_url, "https://x/v1")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

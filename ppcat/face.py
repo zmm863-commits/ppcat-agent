@@ -311,11 +311,13 @@ PAGE = """<!doctype html>
     line-height: 1; z-index: 5;
   }
   .panel {
-    position: fixed; inset: 0; background: rgba(6,10,14,.94); z-index: 10;
+    position: fixed; inset: 0; background: rgba(6,10,14,.975); z-index: 10;
     display: none; flex-direction: column; justify-content: center; gap: 4vmin;
     padding: 6vh 7vw; color: #cfe9f2; font-size: 4.2vmin;
   }
   .panel.on { display: flex; }
+  body.panel-open .say { display: none; }
+  .ptitle { font-size: 5.4vmin; color: #dff4ff; margin-bottom: 1vmin; letter-spacing: .1em; }
   .row { display: flex; flex-direction: column; gap: 1.6vmin; }
   .row label { color: #8fb6c4; font-size: 3.6vmin; }
   .row input[type=range] { width: 100%; accent-color: var(--glow); }
@@ -360,6 +362,7 @@ PAGE = """<!doctype html>
   <div class="caption" id="cap"></div>
   <button id="gear" title="设置">⚙</button>
   <div class="panel" id="panel">
+    <div class="ptitle">设置</div>
     <div class="row">
       <label>音高 <span class="val" id="pitchv">1.50</span></label>
       <input id="pitch" type="range" min="0.8" max="2" step="0.05" value="1.5">
@@ -520,11 +523,13 @@ PAGE = """<!doctype html>
   document.getElementById('gear').addEventListener('click', (event) => {
     event.stopPropagation();
     panel.classList.add('on');
+    document.body.classList.add('panel-open');
     loadSettings();
   });
   document.getElementById('closepanel').addEventListener('click', (event) => {
     event.stopPropagation();
     panel.classList.remove('on');
+    document.body.classList.remove('panel-open');
     petUntil = Date.now() + 300;
   });
   panel.addEventListener('click', (event) => event.stopPropagation());
@@ -553,6 +558,13 @@ PAGE = """<!doctype html>
   });
 
   tick();
+
+  // 直接打开设置：/  ?settings=1
+  if (new URLSearchParams(location.search).has('settings')) {
+    panel.classList.add('on');
+    document.body.classList.add('panel-open');
+    loadSettings();
+  }
 </script>
 </body>
 </html>

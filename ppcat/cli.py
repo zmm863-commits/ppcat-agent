@@ -219,6 +219,16 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--servo", default="", metavar="CMD", help="转头命令，用 {angle} 占位")
     device.add_argument("--mic", default="", metavar="CMD", help="录音命令，用 {out} 占位")
     device.add_argument("--loudness", type=float, default=0.05, help="多响算有动静（0-1，默认 0.05）")
+    device.add_argument(
+        "--asr", default="none", choices=["none", "openai", "command"],
+        help="语音转文字：openai（兼容 /audio/transcriptions）/ command（本地命令）/ none",
+    )
+    device.add_argument("--asr-model", default="whisper-1", help="识别模型名")
+    device.add_argument("--asr-base-url", default="https://api.openai.com/v1", help="识别服务地址")
+    device.add_argument("--asr-key-env", default="OPENAI_API_KEY", help="识别服务的 key 环境变量")
+    device.add_argument("--asr-language", default="zh", help="识别语言")
+    device.add_argument("--asr-cmd", default="", metavar="CMD", help="本地识别命令，用 {wav} 占位")
+    device.add_argument("--asr-timeout", type=float, default=120.0, help="识别超时秒数")
     device.add_argument("--turns", type=int, default=0, help="跑几次触发后退出（0 = 一直跑）")
     device.add_argument(
         "--face-port", type=int, default=0,
@@ -768,6 +778,12 @@ def cmd_device(args: argparse.Namespace) -> int:
     if args.mic:
         os.environ["PPCAT_MIC_CMD"] = args.mic
 
+    from . import asr as asr_module
+
+    recognizer = asr_module.from_args(args)
+    if not isinstance(recognizer, asr_module.NullASR):
+        print(f"[device] 语音识别 {recognizer.name}（{args.asr}）", file=sys.stderr)
+
     config = dev.DeviceConfig(
         workspace=workspace,
         frames_dir=data_dir(workspace) / "frames",
@@ -779,6 +795,7 @@ def cmd_device(args: argparse.Namespace) -> int:
         servo_cmd=args.servo,
         mic_cmd=args.mic,
         notify_cmd=os.environ.get("PPCAT_NOTIFY_CMD", ""),
+        asr=recognizer,
         loudness=args.loudness,
         turns=args.turns,
     )

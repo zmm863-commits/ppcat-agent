@@ -284,7 +284,34 @@ ppcat device --face-port 8790 --interval 1 --cooldown 6
 语音用的是 **Chrome 的 Web Speech API**（`webkitSpeechRecognition`）——
 不花钱、不要 key、不用装东西。浏览器不支持就把按钮藏起来，打字永远能兜底。
 
-### 为什么不用云端 ASR
+### 语音聊天还差什么：一个识别服务
+
+"说话 → 它听懂 → 回答"里，前三步都有，缺的是**把录音变成文字**。
+
+代码已经铺好了，三条路任选：
+
+```bash
+# 1. 云端（最准，要 key）
+ppcat device --asr openai \
+  --asr-base-url https://api.xxx.com/v1 --asr-model whisper-1 --asr-key-env MY_ASR_KEY
+
+# 2. 本地命令（whisper.cpp 这种，stdout 是文字）
+ppcat device --asr command --asr-cmd "whisper-cli -m models/ggml-tiny.bin -f {wav}"
+
+# 3. 不接（默认）——行为跟以前完全一样，只算响度
+ppcat device
+```
+
+接上之后，听到的话会进提示词：
+
+```
+有人说了句话，你听见的是：「你在看什么」。先回应这句话，再看画面。
+```
+
+识别失败、命令不存在、网络不通——一律返回空字符串，退回"只算响度"的
+老行为，不会让设备停下来。
+
+### 为什么当前这个 key 不行
 
 试过了，现在这个 key 的服务里没有语音转文字：
 
