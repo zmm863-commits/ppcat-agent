@@ -5352,5 +5352,85 @@ class TestDeviceNotifications(unittest.TestCase):
         self.assertIn("弹一条", backend.describe())
 
 
+class TestRobotFace(unittest.TestCase):
+    """屏幕上那张脸：状态机 + 两个 HTTP 接口。"""
+
+    def test_the_face_remembers_what_it_was_told(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        self.assertEqual(face.snapshot()["face"], "idle")
+        face.show("talk", "哟，你来了", seen=3, spoke=1)
+        state = face.snapshot()
+        self.assertEqual(state["face"], "talk")
+        self.assertEqual(state["text"], "哟，你来了")
+        self.assertEqual(state["seen"], 3)
+        self.assertEqual(state["spoke"], 1)
+
+    def test_an_unknown_face_is_ignored_not_crashed(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        face.show("talk")
+        face.show("banana")          # 打错字不该把屏幕搞坏
+        self.assertEqual(face.snapshot()["face"], "talk")
+
+    def test_text_is_clipped_so_the_caption_cannot_fill_the_screen(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        face.show("talk", "长" * 500)
+        self.assertLessEqual(len(face.snapshot()["text"]), 200)
+
+    def test_the_two_routes_answer(self) -> None:
+        import json
+        import threading
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        face = Face()
+        face.show("notice")
+        server = serve(face, port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/state", timeout=10) as response:
+            state = json.loads(response.read())
+        self.assertEqual(state["face"], "notice")
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as response:
+            page = response.read().decode("utf-8")
+        self.assertIn("ppcat", page)
+        self.assertIn("requestFullscreen", page, "手机上要能点一下全屏")
+
+    def test_the_device_tells_the_face_what_is_happening(self) -> None:
+        from ppcat.device import DeviceConfig, run_device
+        from ppcat.face import Face
+
+        root = _tmpdir()
+        face = Face()
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "d.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                return None
+
+        config = DeviceConfig(
+            workspace=root, frames_dir=root / "f", interval=0.0, cooldown=0.0,
+            turns=1, sleep=lambda _: None, face_state=face,
+        )
+        run_device(FakeAgent(), config)
+        state = face.snapshot()
+        self.assertGreaterEqual(state["seen"], 1, "触发时要告诉屏幕")
+        self.assertIn(state["face"], ("talk", "quiet"), "跑完要落到说过或没说话")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

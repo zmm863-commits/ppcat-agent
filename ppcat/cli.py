@@ -218,6 +218,10 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--mic", default="", metavar="CMD", help="录音命令，用 {out} 占位")
     device.add_argument("--loudness", type=float, default=0.05, help="多响算有动静（0-1，默认 0.05）")
     device.add_argument("--turns", type=int, default=0, help="跑几次触发后退出（0 = 一直跑）")
+    device.add_argument(
+        "--face-port", type=int, default=0,
+        help="在这个端口起一张会看人的脸，手机浏览器打开即可（0 = 不开）",
+    )
     device.add_argument("--unit", action="store_true", help="只打印 systemd unit，不启动")
     common(device)
 
@@ -747,6 +751,23 @@ def cmd_device(args: argparse.Namespace) -> int:
         print(dev.systemd_unit(config))
         return 0
 
+    face_server = None
+    if args.face_port:
+        from . import face as face_module
+
+        state = face_module.Face()
+        try:
+            face_server = face_module.serve(state, port=args.face_port)
+        except OSError as exc:
+            print(f"[face] 端口 {args.face_port} 起不来：{exc}", file=sys.stderr)
+        else:
+            config.face_state = state
+            print(
+                f"[face] 手机浏览器打开 http://127.0.0.1:{args.face_port}/ "
+                f"就是它的脸（点一下屏幕全屏）",
+                file=sys.stderr,
+            )
+
     session_dir = data_dir(workspace) / "sessions"
     session_dir.mkdir(parents=True, exist_ok=True)
     log_path = session_dir / f"device-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
@@ -790,12 +811,16 @@ def cmd_device(args: argparse.Namespace) -> int:
         f"[device] 日志 {log_path}",
         file=sys.stderr,
     )
-    stats = dev.run_device(
-        agent,
-        config,
-        stop=lambda: cancel.is_set(),
-        log=lambda line: print(line, file=sys.stderr, flush=True),
-    )
+    try:
+        stats = dev.run_device(
+            agent,
+            config,
+            stop=lambda: cancel.is_set(),
+            log=lambda line: print(line, file=sys.stderr, flush=True),
+        )
+    finally:
+        if face_server is not None:
+            face_server.shutdown()
     log.close()
     print(
         f"[device] 看了 {stats.frames} 帧，触发 {stats.triggers} 次，失败 {stats.errors} 次",

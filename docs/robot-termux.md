@@ -175,6 +175,30 @@ adb shell pm grant com.termux.api android.permission.CAMERA
 adb shell pm grant com.termux.api android.permission.RECORD_AUDIO
 ```
 
+## 四点九五、给它一张脸
+
+终端日志是给修程序的人看的。想跟它相处，屏幕得是一张脸。
+
+```bash
+sh face.sh     # 里面是下面这条
+python3 -m ppcat.cli device --face-port 8790 ... 
+```
+
+然后手机上打开 `http://127.0.0.1:8790/`，点一下屏幕全屏，就是它的脸。
+
+| 状态 | 脸长什么样 |
+|---|---|
+| standby | 眼睛圆，嘴是笑弧，慢慢眨眼 |
+| looking | 眼睛放大一圈，嘴变成小 O |
+| thinking | 眼睛微微上抬、缩小，嘴不动 |
+| speaking | 嘴一张一合（暖黄色），下面浮出它说的话 |
+| quiet | 眼睛眯成两条缝，嘴是细线 |
+
+全在一个 HTML 文件里，纯 CSS 画，零依赖。想改颜色就改 `--glow`，
+想加表情就往 `body.xxx` 里加一条规则——不用碰 Python。
+
+点屏幕会请求全屏（安卓浏览器必须由用户手势触发，这是系统规定）。
+
 ## 五、手机版的三个真相
 
 **1. 息屏后相机可能不可用。** 看机型：有的系统允许后台调用 Camera2，有的直接拒绝。

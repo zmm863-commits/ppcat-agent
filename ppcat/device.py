@@ -213,6 +213,8 @@ class DeviceConfig:
     # Below this, a room is "quiet". RMS of ordinary speech at arm's length
     # lands around 0.05-0.15; a fan or air conditioner sits under 0.01.
     loudness: float = 0.05
+    # 屏幕上那张脸（ppcat.face.Face）。None = 没接屏幕，只在终端里跑。
+    face_state: Any = None
     turns: int = 0                      # 0 = run until stopped
     # A ceiling on frames looked at. `turns` counts triggers, and a long
     # cooldown can mean no trigger for hours; without this a test that asks for
@@ -520,6 +522,12 @@ def run_device(
     camera = Camera(config)
     ear = Ear(config)
     stats = DeviceStats()
+    face_state = config.face_state       # may be None: no screen attached
+
+    def express(mood: str, text: str | None = None) -> None:
+        """Tell the screen what to show. No screen, no call."""
+        if face_state is not None:
+            face_state.show(mood, text, seen=stats.triggers, spoke=len(stats.spoken))
 
     def face(symbol: str, note: str = "") -> None:
         """A one-line face on the terminal, so a running device looks alive."""
@@ -551,6 +559,7 @@ def run_device(
         picture_changed = changed(previous, current, config.threshold)
         if picture_changed or loudness >= config.loudness:
             face("(⊙_⊙)", "注意到变化")
+            express("notice")
             now = config.clock()
             if now - last_spoke >= config.cooldown:
                 stats.triggers += 1
@@ -564,6 +573,7 @@ def run_device(
                     why = f"有声音（{loudness:.2f}）"
                 say(f"\n[device]    信号：{why}")
                 notify(config, "它有动静了", f"第 {stats.triggers} 次 · {why}")
+                express("think")
                 try:
                     agent.log.append(
                         "user.message",
@@ -585,9 +595,15 @@ def run_device(
                 last_spoke = now
                 said = recent_speech(agent)
                 face("(◕‿◕)♪" if said else "(－_－)", said[-1][:16] if said else "看过，没说话")
+                if said:
+                    stats.spoken.append(said[-1])
+                    express("talk", said[-1])
+                else:
+                    express("quiet")
             else:
                 say("\n[device] 有变化，但还在冷却期")
                 face("(－_－)", "冷却中")
+                express("quiet")
         previous = current
 
         if config.turns and stats.triggers >= config.turns:
