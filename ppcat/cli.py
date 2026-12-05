@@ -702,6 +702,16 @@ def cmd_commit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _settings_path(workspace: Path) -> Path:
+    """设置存哪儿。工作区的 .ppcat/device.json，跟日志放一起。"""
+    from .plat import data_dir
+
+    try:
+        return data_dir(workspace) / "device.json"
+    except Exception:  # noqa: BLE001 - 算不出来就退到工作区根
+        return workspace / ".ppcat" / "device.json"
+
+
 def _open_face(url: str) -> bool:
     """在手机上把脸甩到屏幕上。不是安卓就返回 False，让调用方给出地址。"""
     import os as _os
@@ -780,7 +790,8 @@ def cmd_device(args: argparse.Namespace) -> int:
     if args.face_port:
         from . import face as face_module
 
-        state = face_module.Face()
+        settings_path = _settings_path(workspace)
+        state = face_module.Face(settings_path=settings_path)
         try:
             face_server = face_module.serve(state, port=args.face_port, host=args.face_host)
         except OSError as exc:
@@ -788,6 +799,7 @@ def cmd_device(args: argparse.Namespace) -> int:
         else:
             config.face_state = state
             config.gaze_cmd = face_module.image_decoder()
+            config.settings_path = settings_path
             url = f"http://127.0.0.1:{args.face_port}/"
             if args.face_host not in ("127.0.0.1", "localhost"):
                 # 局域网能看 = 同一 WiFi 下任何人都能看它的脸、也能给它发话。

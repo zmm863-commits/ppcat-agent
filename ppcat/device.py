@@ -219,6 +219,8 @@ class DeviceConfig:
     servo_cmd: str = ""
     mic_cmd: str = ""
     notify_cmd: str = ""
+    # 屏幕上那个齿轮改的就是这个文件。None = 没有可改的（比如测试里）
+    settings_path: Any = None
     # Below this, a room is "quiet". RMS of ordinary speech at arm's length
     # lands around 0.05-0.15; a fan or air conditioner sits under 0.01.
     loudness: float = 0.05
@@ -445,7 +447,21 @@ class Voice:
         command = self.config.speak_cmd
         if not command:
             return f"(模拟) 说：{body}"
-        code, output = _run(command.replace("{text}", body.replace('"', "'")))
+
+        # 每次开口前读一遍设置：屏幕上的齿轮改完立刻生效，不用重启。
+        settings = None
+        if self.config.settings_path is not None:
+            from . import settings as settings_module
+
+            settings = settings_module.load(Path(str(self.config.settings_path)))
+            command = settings_module.voice_command(command, settings)
+
+        if "{text}" in command:
+            # 老式：把话塞进命令行
+            code, output = _run(command.replace("{text}", body.replace('"', "'")))
+        else:
+            # 新式：正文从 stdin 进，中文和标点都不打架
+            code, output = _run(command, stdin_text=body + "\n")
         if code != 0:
             return f"说了，但扬声器命令失败（{code}）：{output.strip()[:120]}"
         return f"说：{body}"
@@ -480,6 +496,15 @@ class DeviceStats:
     errors: int = 0
 
 
+def _chatty(config: "DeviceConfig") -> int:
+    """屏幕上那个滑块的当前值。没接屏幕就用中等程度。"""
+    if config.settings_path is None:
+        return 1
+    from . import settings as settings_module
+
+    return int(settings_module.load(Path(str(config.settings_path))).get("chatty", 1))
+
+
 def recent_speech(agent: Any, limit: int = 3) -> list[str]:
     """What it already said, so it does not greet the same person twice.
 
@@ -502,8 +527,21 @@ def recent_speech(agent: Any, limit: int = 3) -> list[str]:
     return said[-limit:]
 
 
+CHATTY_LINES = {
+    0: (
+        "- 只是光线变化、空调风声、远处杂音：调用 wait，不要出声",
+    ),
+    1: (
+        "- 只是光线变化、空调风声、远处杂音：调用 wait，不要出声",
+    ),
+    2: (
+        "- 除非真的什么都没发生，否则都可以说一句；看到什么、想到什么都可以讲",
+    ),
+}
+
+
 def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: float = 0.0,
-                    said: list[str] | None = None) -> str:
+                    said: list[str] | None = None, chatty: int = 1) -> str:
     """The prompt that turns one changed picture (and maybe a sound) into a turn."""
     signals: list[str] = []
     if picture_changed:
@@ -514,8 +552,10 @@ def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: flo
         "刚拍的一张画面就在这条消息里。" + ("；".join(signals) or "没有明显变化") + "。",
         "判断一下值不值得说话：",
         "- 有人、有新东西、有明显动静（画面或声音）：用 speak 说一句，需要的话用 look 转过去",
-        "- 只是光线变化、空调风声、远处杂音：调用 wait，不要出声",
+        *CHATTY_LINES.get(int(chatty), CHATTY_LINES[1]),
     ]
+    if int(chatty) >= 1:
+        lines.insert(2, "- 你是个爱说话的人，一句话讲得不冷淡、带点自己的看法")
     if said:
         lines.append("你最近说过：" + " / ".join(f"「{line}」" for line in said))
         lines.append("如果这次没有新内容，就不要再重复一遍。")
@@ -633,6 +673,7 @@ def run_device(
                                 picture_changed=picture_changed,
                                 loudness=loudness if loudness >= config.loudness else 0.0,
                                 said=recent_speech(agent),
+                                chatty=_chatty(config),
                             ),
                             "images": [str(frame.path)],
                         },

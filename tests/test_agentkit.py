@@ -5804,6 +5804,108 @@ class TestRaspberryPiWiring(unittest.TestCase):
         source = Path(cli.__file__).read_text(encoding="utf-8")
         for name in ("PPCAT_SPEAK_CMD", "PPCAT_SERVO_CMD", "PPCAT_CAMERA_CMD", "PPCAT_MIC_CMD"):
             self.assertIn(name, source)
+class TestVoiceSettings(unittest.TestCase):
+    """音高、语速、话痨——屏幕上的齿轮改的就是这些。"""
+
+    def test_defaults_are_a_childish_voice(self) -> None:
+        from ppcat.settings import DEFAULTS
+
+        self.assertGreater(DEFAULTS["pitch"], 1.0, "默认要比原声高一点才像小孩")
+        self.assertLess(DEFAULTS["rate"], 1.0, "稍慢一点")
+
+    def test_pitch_and_rate_are_written_into_the_command(self) -> None:
+        from ppcat.settings import DEFAULTS, voice_command
+
+        command = voice_command("termux-tts-speak {text}", DEFAULTS)
+        self.assertIn("-p 1.5", command)
+        self.assertIn("-r 0.95", command)
+        self.assertNotIn("{text}", command, "正文要走 stdin，不该留在命令行里")
+
+    def test_espeak_gets_its_own_units(self) -> None:
+        """espeak 的音高是 0-99，速度是字/分钟，不能照搬 1.5。"""
+        from ppcat.settings import DEFAULTS, voice_command
+
+        command = voice_command("espeak-ng {text}", DEFAULTS)
+        self.assertIn("-p 75", command)
+        self.assertIn("-s 166", command)
+
+    def test_values_are_clamped_so_a_slider_cannot_break_the_voice(self) -> None:
+        from ppcat.settings import clamp
+
+        self.assertLessEqual(clamp("pitch", 99), 2.0)
+        self.assertGreaterEqual(clamp("pitch", -5), 0.6)
+        self.assertEqual(clamp("chatty", 9), 2)
+        self.assertEqual(clamp("chatty", -1), 0)
+
+    def test_a_broken_settings_file_falls_back_to_defaults(self) -> None:
+        from ppcat.settings import DEFAULTS, load
+
+        root = _tmpdir()
+        path = root / "device.json"
+        path.write_text("{ this is not json", encoding="utf-8")
+        self.assertEqual(load(path), DEFAULTS)
+
+    def test_saving_merges_instead_of_replacing(self) -> None:
+        from ppcat.settings import DEFAULTS, save
+
+        root = _tmpdir()
+        path = root / "device.json"
+        save(path, {"pitch": 1.8})
+        settings = save(path, {"chatty": 2})
+        self.assertEqual(settings["pitch"], 1.8, "改话痨不该把音高重置")
+        self.assertEqual(settings["chatty"], 2)
+        self.assertEqual(settings["rate"], DEFAULTS["rate"])
+
+    def test_the_settings_route_reads_and_writes(self) -> None:
+        import json
+        import threading
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        root = _tmpdir()
+        face = Face(settings_path=root / "device.json")
+        server = serve(face, port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/settings",
+            data=json.dumps({"pitch": 1.7, "chatty": 2}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            saved = json.loads(response.read())
+        self.assertEqual(saved["pitch"], 1.7)
+        self.assertEqual(saved["chatty"], 2)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/settings", timeout=10) as response:
+            reloaded = json.loads(response.read())
+        self.assertEqual(reloaded["pitch"], 1.7, "存在文件里，重读也要在")
+
+
+class TestChatty(unittest.TestCase):
+    """话痨程度改了提示词，不是改了代码。"""
+
+    def _message(self, chatty: int):
+        from ppcat.device import Frame, trigger_message
+
+        return trigger_message(Frame(Path("/x.jpg"), 1, "a"), chatty=chatty)
+
+    def test_a_talkative_mode_asks_for_more(self) -> None:
+        self.assertIn("爱说话", self._message(1))
+        self.assertIn("什么都没发生", self._message(2))
+
+    def test_quiet_mode_still_says_keep_silent(self) -> None:
+        text = self._message(0)
+        self.assertIn("wait", text)
+        self.assertNotIn("爱说话", text)
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

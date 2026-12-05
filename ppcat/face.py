@@ -40,9 +40,37 @@ class Face:
     #: happy   被摸头了
     FACES = ("idle", "notice", "think", "talk", "quiet", "happy")
 
-    def __init__(self) -> None:
+    def __init__(self, settings_path: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._typed: list[str] = []
+        # 屏幕上的齿轮改的就是这个文件
+        self._settings_path = settings_path
+        self._state: dict[str, Any] = {
+            "face": "idle",
+            "text": "",
+            "gaze": 0.0,
+            "seen": 0,
+            "spoke": 0,
+            "since": 0.0,
+        }
+
+    def settings(self) -> dict:
+        from . import settings as settings_module
+
+        if self._settings_path is None:
+            return dict(settings_module.DEFAULTS)
+        return settings_module.load(Path(str(self._settings_path)))
+
+    def update_settings(self, changes: dict) -> dict:
+        from . import settings as settings_module
+
+        if self._settings_path is None:
+            merged = dict(settings_module.DEFAULTS)
+            for key, value in changes.items():
+                if key in merged:
+                    merged[key] = settings_module.clamp(key, value)
+            return merged
+        return settings_module.save(Path(str(self._settings_path)), changes)
         self._state: dict[str, Any] = {
             "face": "idle",
             "text": "",
@@ -276,6 +304,32 @@ PAGE = """<!doctype html>
     position: fixed; bottom: 1.4vh; font-size: 2.6vmin; letter-spacing: .18em;
     color: #2f4a55; text-transform: uppercase;
   }
+  #gear {
+    position: fixed; top: 2vh; right: 3vw; width: 9vmin; height: 9vmin;
+    border-radius: 50%; border: 1px solid rgba(110,231,255,.28);
+    background: rgba(14,26,34,.8); color: #7fd4e8; font-size: 4.4vmin;
+    line-height: 1; z-index: 5;
+  }
+  .panel {
+    position: fixed; inset: 0; background: rgba(6,10,14,.94); z-index: 10;
+    display: none; flex-direction: column; justify-content: center; gap: 4vmin;
+    padding: 6vh 7vw; color: #cfe9f2; font-size: 4.2vmin;
+  }
+  .panel.on { display: flex; }
+  .row { display: flex; flex-direction: column; gap: 1.6vmin; }
+  .row label { color: #8fb6c4; font-size: 3.6vmin; }
+  .row input[type=range] { width: 100%; accent-color: var(--glow); }
+  .row .val { color: var(--glow); font-size: 3.4vmin; }
+  .seg { display: flex; gap: 2vmin; }
+  .seg button {
+    flex: 1; padding: 2.4vmin 0; border-radius: 10vmin; font-size: 3.8vmin;
+    border: 1px solid rgba(110,231,255,.3); background: transparent; color: #8fb6c4;
+  }
+  .seg button.on { background: var(--glow); color: #06222b; border-color: var(--glow); }
+  .panel .close {
+    margin-top: 2vmin; padding: 3vmin; border-radius: 12vmin; border: none;
+    background: var(--glow); color: #06222b; font-size: 4.2vmin; font-weight: 600;
+  }
   .say {
     position: fixed; left: 0; right: 0; bottom: 6vh; display: flex; gap: 2vmin;
     padding: 0 4vw; transition: opacity .4s ease;
@@ -304,6 +358,26 @@ PAGE = """<!doctype html>
     <div class="mouth" id="mouth"></div>
   </div>
   <div class="caption" id="cap"></div>
+  <button id="gear" title="设置">⚙</button>
+  <div class="panel" id="panel">
+    <div class="row">
+      <label>音高 <span class="val" id="pitchv">1.50</span></label>
+      <input id="pitch" type="range" min="0.8" max="2" step="0.05" value="1.5">
+    </div>
+    <div class="row">
+      <label>语速 <span class="val" id="ratev">0.95</span></label>
+      <input id="rate" type="range" min="0.6" max="1.4" step="0.05" value="0.95">
+    </div>
+    <div class="row">
+      <label>话多话少</label>
+      <div class="seg">
+        <button data-chatty="0">克制</button>
+        <button data-chatty="1">正常</button>
+        <button data-chatty="2">话痨</button>
+      </div>
+    </div>
+    <button class="close" id="closepanel">好了</button>
+  </div>
   <div class="say">
     <button id="mic" title="按住说话" style="display:none">🎤</button>
     <input id="sayin" type="text" placeholder="跟它说句话…" autocomplete="off">
@@ -408,8 +482,70 @@ PAGE = """<!doctype html>
   }
 
   // 点空白处 = 摸头 + 全屏；点到输入框这些就不算
+  // ── 设置面板 ──────────────────────────────────────────────
+  const panel = document.getElementById('panel');
+  const pitch = document.getElementById('pitch');
+  const rate = document.getElementById('rate');
+  let chatty = 1;
+
+  function paintSettings(st) {
+    if (!st) return;
+    if (st.pitch !== undefined) { pitch.value = st.pitch; document.getElementById('pitchv').textContent = Number(st.pitch).toFixed(2); }
+    if (st.rate !== undefined) { rate.value = st.rate; document.getElementById('ratev').textContent = Number(st.rate).toFixed(2); }
+    if (st.chatty !== undefined) {
+      chatty = Number(st.chatty);
+      document.querySelectorAll('.seg button').forEach((b) => {
+        b.classList.toggle('on', Number(b.dataset.chatty) === chatty);
+      });
+    }
+  }
+
+  async function loadSettings() {
+    try {
+      const res = await fetch('/settings', { cache: 'no-store' });
+      paintSettings(await res.json());
+    } catch (e) { /* 读不到就用默认值 */ }
+  }
+
+  async function saveSettings(changes) {
+    try {
+      const res = await fetch('/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(changes),
+      });
+      paintSettings(await res.json());
+    } catch (e) { foot.textContent = 'ppcat · 没保存上'; }
+  }
+
+  document.getElementById('gear').addEventListener('click', (event) => {
+    event.stopPropagation();
+    panel.classList.add('on');
+    loadSettings();
+  });
+  document.getElementById('closepanel').addEventListener('click', (event) => {
+    event.stopPropagation();
+    panel.classList.remove('on');
+    petUntil = Date.now() + 300;
+  });
+  panel.addEventListener('click', (event) => event.stopPropagation());
+  pitch.addEventListener('input', () => {
+    document.getElementById('pitchv').textContent = Number(pitch.value).toFixed(2);
+  });
+  pitch.addEventListener('change', () => saveSettings({ pitch: Number(pitch.value) }));
+  rate.addEventListener('input', () => {
+    document.getElementById('ratev').textContent = Number(rate.value).toFixed(2);
+  });
+  rate.addEventListener('change', () => saveSettings({ rate: Number(rate.value) }));
+  document.querySelectorAll('.seg button').forEach((button) => {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      saveSettings({ chatty: Number(button.dataset.chatty) });
+    });
+  });
+
   document.body.addEventListener('click', (event) => {
     if (event.target.closest('.say')) return;
+    if (panel.classList.contains('on')) return;
     petUntil = Date.now() + 2500;
     paint('happy', '（蹭了一下）');
     const el = document.documentElement;
@@ -429,6 +565,15 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server naming
         if self.path.split("?")[0] == "/state":
             body = json.dumps(self.face.snapshot(), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.split("?")[0] == "/settings":
+            body = json.dumps(self.face.settings(), ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -467,7 +612,25 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self) -> None:  # noqa: N802 - http.server naming
-        if self.path.split("?")[0] != "/say":
+        path = self.path.split("?")[0]
+        if path == "/settings":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 4096)) if length else b""
+            try:
+                changes = json.loads(raw.decode("utf-8", "replace") or "{}")
+            except ValueError:
+                changes = {}
+            body = json.dumps(
+                self.face.update_settings(changes if isinstance(changes, dict) else {}),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path != "/say":
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
