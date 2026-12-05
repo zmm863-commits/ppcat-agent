@@ -5495,5 +5495,32 @@ class TestFaceGaze(unittest.TestCase):
         self.assertIn("animationDuration", PAGE, "嘴型要跟着字数走")
 
 
+class TestDeviceCliSmoke(unittest.TestCase):
+    """真的把 device 命令跑一遍。
+
+    教训：`--face-port` 分支里少了一个 import shutil，本机测试全绿，
+    手机上一点就 NameError。CLI 的每个分支都该被真的执行一次。
+    """
+
+    def test_device_with_face_port_runs_and_exits(self) -> None:
+        import subprocess
+
+        root = _tmpdir()
+        env = dict(
+            __import__("os").environ,
+            PPCAT_HOME=str(root / "home"),
+            PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+        )
+        done = subprocess.run(
+            [sys.executable, "-m", "ppcat.cli", "device",
+             "--workspace", str(root), "--provider", "mock",
+             "--face-port", "0", "--turns", "1", "--interval", "0.1", "--cooldown", "0"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, env=env,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-800:])
+        self.assertIn("[device]", done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
