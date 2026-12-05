@@ -224,6 +224,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--face-port", type=int, default=0,
         help="在这个端口起一张会看人的脸，手机浏览器打开即可（0 = 不开）",
     )
+    device.add_argument(
+        "--face-host", default="127.0.0.1",
+        help="脸服务监听地址。默认只有本机能看；树莓派没屏幕时用 0.0.0.0 让局域网能看",
+    )
     device.add_argument("--unit", action="store_true", help="只打印 systemd unit，不启动")
     common(device)
 
@@ -775,13 +779,20 @@ def cmd_device(args: argparse.Namespace) -> int:
 
         state = face_module.Face()
         try:
-            face_server = face_module.serve(state, port=args.face_port)
+            face_server = face_module.serve(state, port=args.face_port, host=args.face_host)
         except OSError as exc:
             print(f"[face] 端口 {args.face_port} 起不来：{exc}", file=sys.stderr)
         else:
             config.face_state = state
             config.gaze_cmd = shutil.which("ffmpeg") or shutil.which("convert") or ""
             url = f"http://127.0.0.1:{args.face_port}/"
+            if args.face_host not in ("127.0.0.1", "localhost"):
+                # 局域网能看 = 同一 WiFi 下任何人都能看它的脸、也能给它发话。
+                print(
+                    f"[face] 警告：监听在 {args.face_host}，同一网络里任何人都能打开"
+                    f" http://<本机IP>:{args.face_port}/ 并对它说话。没有密码。",
+                    file=sys.stderr,
+                )
             opened = _open_face(url)
             print(
                 f"[face] 它的脸在 {url} "

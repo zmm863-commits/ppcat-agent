@@ -101,8 +101,13 @@ NOTIFY_CANDIDATES = (
     ("termux-notification", "termux-notification --id ppcat-device --title ppcat"),
 )
 MIC_CANDIDATES = (
-    # 2 秒、16k、单声道：够判断"有没有动静"，又不至于每轮等太久
+    # 一秒、16k、单声道：够判断"有没有动静"，又不至于每轮等太久。
+    # 两个都写 wav，ppcat 用标准库 wave 读，不依赖任何解码器。
     ("termux-microphone-record", "termux-microphone-record -f {out} -l 1 -r 16000 -c"),
+    # 树莓派 / 普通 Linux：alsa-utils 里的 arecord，Raspberry Pi OS 默认就有
+    ("arecord", "arecord -q -f S16_LE -r 16000 -c 1 -d 1 {out}"),
+    # macOS
+    ("rec", "rec -q -r 16000 -c 1 -b 16 {out} trim 0 1"),
 )
 SPEAK_CANDIDATES = (
     ("termux-tts-speak", "termux-tts-speak {text}"),
