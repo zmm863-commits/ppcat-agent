@@ -136,14 +136,44 @@ source ~/ppcat-agent/.ppcat-key
 
 | 通道 | 状态 |
 |---|---|
+| 手机通知（`termux-notification`，触发与说话各弹一条） | ✅ 真机验证过 |
 | 终端状态脸（`(◕‿◕)` / `(⊙_⊙)` / `(◕‿◕)♪` / `(－_－)`，同一行刷新） | 代码已加，会被日志顶掉，效果一般 |
-| 手机通知（`termux-notification`，触发与说话各弹一条） | **代码已加，真机未通** |
 
-通知没通的原因还没查清：`termux-notification` 命令在终端里能执行、没有报错，
-但通知栏里看不到；授予了 `POST_NOTIFICATIONS`、也设了 `appops allow`，仍然没有。
-在修好之前，别指望锁屏时能看到它。
+通知实测能弹：
 
-**现在想确认它在跑，只能看终端里的滚动日志，或者 `ls ~/ppcat-agent/.ppcat/sessions/`。**
+```
+Termux:API · 现在
+  ppcat  它有动静了：第 1 次 · 画面变了
+  ppcat  它说：哟，你来了。
+```
+
+### 踩过的坑：`adb install` 说 Success，包其实不在
+
+第一次装 Termux:API，`adb install -r` 返回 `Success`，但它是**真的没装上**：
+
+```
+$ pm path com.termux.api
+（空）
+$ pm list packages | grep termux
+package:com.termux          ← 只有这一个
+```
+
+后果很隐蔽：`termux-notification` 命令不存在，`ppcat device` 探测不到通知通道，
+一晚上都在查代码。相机和喇叭当时是好的，所以没人怀疑安装。
+
+**判据不是 install 的输出，是 `pm path <分包名>`。** 装完立刻验一次：
+
+```bash
+adb shell pm path com.termux.api   # 必须打印出 base.apk 路径
+```
+
+重装之后通知立刻就好了。授予权限也是一步：
+
+```bash
+adb shell pm grant com.termux.api android.permission.POST_NOTIFICATIONS
+adb shell pm grant com.termux.api android.permission.CAMERA
+adb shell pm grant com.termux.api android.permission.RECORD_AUDIO
+```
 
 ## 五、手机版的三个真相
 
