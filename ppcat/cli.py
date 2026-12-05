@@ -739,6 +739,9 @@ def cmd_device(args: argparse.Namespace) -> int:
         args.camera = args.camera or backend.camera
         args.speak = args.speak or backend.speak
         args.servo = args.servo or backend.servo
+        # 探测到了却没接进 config：日志里显示"听声音 termux-microphone-record"，
+        # 实际上一次都没录过。手机和树莓派两头都受影响。
+        args.mic = args.mic or backend.mic
         if backend.notify:
             os.environ.setdefault("PPCAT_NOTIFY_CMD", backend.notify)
 

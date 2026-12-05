@@ -23,6 +23,31 @@
 探测逻辑在 `ppcat/device.py` 的 `CAMERA_CANDIDATES` / `SPEAK_CANDIDATES` /
 `MIC_CANDIDATES`，按顺序找第一个存在的命令。找不到就用模拟。
 
+## 已经用假命令预演过一遍
+
+没有树莓派硬件，也可以用假的 `rpicam-still` / `espeak-ng` / `arecord` 把整条链路跑通：
+
+```sh
+# 三个壳脚本放进 PATH，产出的必须是真的 JPEG 和 WAV
+PATH=/tmp/pi/bin:$PATH ppcat device --workspace /tmp/pi/ws --turns 2 --interval 0.4
+```
+
+结果（两条触发路径都走到了）：
+
+```
+[device] 第 1 次触发：frame-00001.jpg （5552 字节）
+[device]    信号：画面变了
+[device] 第 2 次触发：frame-00002.jpg （5552 字节）
+[device]    信号：有声音（0.13）
+[device] 看了 2 帧，触发 2 次，失败 0 次
+```
+
+第一帧是画面变化触发的，第二帧画面没动、由 `arecord` 录到声音触发。
+
+**这一遍抓到一个真 bug**：`backend.mic` 探测到了却没有赋给 `args.mic`，
+所以日志里一直显示"听声音 arecord …"，实际上一次都没录过。手机上也一样。
+已修，并加了防回归的断言。
+
 ## 搬之前必须验的四件事
 
 **1. 相机能不能拍**

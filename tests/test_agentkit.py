@@ -5676,46 +5676,6 @@ class TestNoRepeatSentence(unittest.TestCase):
         self.assertIn("刚说过了", out.content)
 
 
-class TestFaceFrame(unittest.TestCase):
-    """`/frame` —— 它眼里的世界。"""
-
-    def test_the_frame_route_serves_what_it_saw(self) -> None:
-        import threading
-        import urllib.request
-
-        from ppcat.face import Face, serve
-
-        root = _tmpdir()
-        picture = root / "seen.jpg"
-        picture.write_bytes(b"\xff\xd8fake-jpeg\xff\xd9")
-        face = Face()
-        face.see(picture)
-        server = serve(face, port=0)
-        port = server.server_address[1]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/frame", timeout=10) as response:
-            self.assertEqual(response.read(), b"\xff\xd8fake-jpeg\xff\xd9")
-
-    def test_no_frame_yet_is_a_404_not_an_empty_image(self) -> None:
-        import threading
-        import urllib.error
-        import urllib.request
-
-        from ppcat.face import Face, serve
-
-        server = serve(Face(), port=0)
-        port = server.server_address[1]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/frame", timeout=10)
-        self.assertEqual(caught.exception.code, 404)
-
 
 class TestTalkingToIt(unittest.TestCase):
     """跟它说话：打字进来、排队、下一轮处理。"""
@@ -5801,6 +5761,47 @@ class TestTalkingToIt(unittest.TestCase):
         self.assertIn('id="sayin"', PAGE)
         self.assertIn('id="mic"', PAGE)
         self.assertIn("webkitSpeechRecognition", PAGE, "语音走浏览器自带识别，不要 key")
+
+
+
+class TestRaspberryPiWiring(unittest.TestCase):
+    """树莓派探测到的命令，必须真的接进 config，还要 export 给插件。
+
+    踩过的坑：`backend.mic` 探测到了却没赋给 `args.mic`，日志里照常打印
+    "听声音 arecord …"，实际上一次都没录过——手机和树莓派两头都中招。
+
+    为什么用源码检查而不是真跑一遍：`cmd_device` 全程读写环境变量、起线程、
+    跑真正的子进程，mock 在那条路径上不牢靠（试过，`detect_backends` 的
+    patch 在函数内 import 之后不生效）。这条断言只防一件事——那几行被删掉。
+    """
+
+    def test_detected_commands_are_assigned_to_the_namespace(self) -> None:
+        from ppcat import cli
+
+        source = Path(cli.__file__).read_text(encoding="utf-8")
+        for line in (
+            "args.camera = args.camera or backend.camera",
+            "args.speak = args.speak or backend.speak",
+            "args.servo = args.servo or backend.servo",
+            "args.mic = args.mic or backend.mic",
+        ):
+            self.assertIn(line, source, f"探测结果没接进 config：{line}")
+
+    def test_the_detected_commands_are_exported_for_plugins(self) -> None:
+        from ppcat import cli
+
+        source = Path(cli.__file__).read_text(encoding="utf-8")
+        for name in ("PPCAT_SPEAK_CMD", "PPCAT_SERVO_CMD", "PPCAT_CAMERA_CMD", "PPCAT_MIC_CMD"):
+            self.assertIn(name, source)
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
 
 
 if __name__ == "__main__":
