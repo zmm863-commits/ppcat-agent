@@ -552,6 +552,8 @@ def run_device(
             return stats
         frame = camera.capture()
         stats.frames += 1
+        if face_state is not None:
+            face_state.see(frame.path)
         try:
             current = frame.path.read_bytes()
         except OSError:

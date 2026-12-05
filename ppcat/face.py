@@ -68,6 +68,15 @@ class Face:
                     self._state[key] = int(value)
             self._state["since"] = time.time()
 
+    def see(self, frame: Any) -> None:
+        """记住最近一帧的位置，好让 /frame 把它吐出来。
+
+        这是"它眼里的世界"：调试的时候比任何日志都直观——
+        模型说"有个塑料筐"，你能自己看看那个筐长什么样。
+        """
+        with self._lock:
+            self._state["frame"] = str(frame) if frame else ""
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             data = dict(self._state)
@@ -306,6 +315,24 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if self.path.split("?")[0] == "/frame":
+            frame = str(self.face.snapshot().get("frame") or "")
+            try:
+                data = Path(frame).read_bytes() if frame else b""
+            except OSError:
+                data = b""
+            if not data:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         if self.path.split("?")[0] in ("/", "/index.html"):
             body = PAGE.encode("utf-8")

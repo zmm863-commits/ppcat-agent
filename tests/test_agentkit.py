@@ -5580,5 +5580,46 @@ class TestOpenFace(unittest.TestCase):
                 self.assertFalse(cli._open_face("http://127.0.0.1:8790/"))
 
 
+class TestFaceFrame(unittest.TestCase):
+    """`/frame` —— 它眼里的世界。"""
+
+    def test_the_frame_route_serves_what_it_saw(self) -> None:
+        import threading
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        root = _tmpdir()
+        picture = root / "seen.jpg"
+        picture.write_bytes(b"\xff\xd8fake-jpeg\xff\xd9")
+        face = Face()
+        face.see(picture)
+        server = serve(face, port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/frame", timeout=10) as response:
+            self.assertEqual(response.read(), b"\xff\xd8fake-jpeg\xff\xd9")
+
+    def test_no_frame_yet_is_a_404_not_an_empty_image(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        server = serve(Face(), port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/frame", timeout=10)
+        self.assertEqual(caught.exception.code, 404)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
