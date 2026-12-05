@@ -261,7 +261,16 @@ def _run(cmd: str, timeout: float = 20.0, stdin_text: str | None = None) -> tupl
     """Run one hardware command. Missing commands are a report, not a crash."""
     try:
         done = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=timeout, input=stdin_text
+            cmd,
+            shell=True,
+            capture_output=True,
+            # Windows 的 text=True 用 cp1252，写中文 stdin 直接 UnicodeEncodeError。
+            # 这个项目全程 UTF-8，显式指定编码，读不出来的字节替换掉而不是崩。
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            input=stdin_text,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, f"{type(exc).__name__}: {exc}"

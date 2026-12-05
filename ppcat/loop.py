@@ -86,6 +86,8 @@ def run_check(spec: CheckSpec, cwd: Path, policy: Any = None) -> CheckOutcome:
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=spec.timeout_s,
         )
     except subprocess.TimeoutExpired:

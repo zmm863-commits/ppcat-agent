@@ -89,7 +89,8 @@ class ChangeSet:
 def _git(root: Path, *args: str, timeout: float = 30.0) -> tuple[int, str, str]:
     try:
         done = subprocess.run(
-            ["git", *args], cwd=str(root), capture_output=True, text=True, timeout=timeout
+            ["git", *args], cwd=str(root), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, "", str(exc)

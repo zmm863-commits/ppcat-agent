@@ -67,11 +67,11 @@ def audit_changes(root: Path | str, timeout: float = 20.0) -> ChangeAudit:
     try:
         status = subprocess.run(
             [git, "-C", str(root), "status", "--porcelain"],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
         shortstat = subprocess.run(
             [git, "-C", str(root), "diff", "--shortstat", "HEAD"],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return ChangeAudit(note=f"git 调用失败：{exc}")
