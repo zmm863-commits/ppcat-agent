@@ -5301,28 +5301,37 @@ class TestDeviceNotifications(unittest.TestCase):
     """手机锁屏时唯一看得见的通道：通知。"""
 
     def test_the_body_goes_through_stdin_not_the_command_line(self) -> None:
-        """把话塞进命令行，引号会打架；stdin 怎么都安全。"""
-        import sys
+        """命令行里只允许 ASCII，中文一律走 stdin。
+
+        真起一个子进程在 Windows 上验不了这件事：cmd.exe 的代码页、子进程
+        stdin 的编码、测试脚本自己的 locale 三层叠在一起，测出来的是环境不是逻辑。
+        所以这里直接看调用参数——这才是我们要保证的契约。
+        """
+        from unittest import mock
 
         from ppcat.device import DeviceConfig, notify
 
         root = _tmpdir()
-        script = root / "note.py"
-        script.write_text(
-            "import sys, pathlib\n"
-            "pathlib.Path(r'" + str(root / "got.txt") + "').write_text(sys.stdin.read(), encoding='utf-8')\n",
-            encoding="utf-8",
-        )
         config = DeviceConfig(
             workspace=root,
             frames_dir=root / "f",
-            notify_cmd=f'"{sys.executable}" "{script}"',
+            notify_cmd="termux-notification --id ppcat-device --title ppcat",
         )
-        notify(config, "它说", '他说"有人来了"')
-        written = (root / "got.txt").read_text(encoding="utf-8")
-        self.assertIn("它说", written)
-        self.assertIn('他说"有人来了"', written, "带引号的内容要原样到达")
-        self.assertNotIn(str(sys.executable), written)
+        calls: list[tuple] = []
+
+        def fake_run(*args, **kwargs):
+            calls.append((args, kwargs))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("ppcat.device.subprocess.run", side_effect=fake_run):
+            notify(config, "它说", '他说"有人来了"')
+
+        self.assertEqual(len(calls), 1)
+        command = calls[0][0][0]
+        self.assertNotIn("它说", command, "中文不能出现在命令行里")
+        self.assertNotIn("有人来了", command)
+        self.assertIn("它说", calls[0][1]["input"], "中文要经 stdin 过去")
+        self.assertIn('他说"有人来了"', calls[0][1]["input"], "带引号的内容要原样保留")
 
     def test_no_notifier_configured_is_silent(self) -> None:
         from ppcat.device import DeviceConfig, notify
