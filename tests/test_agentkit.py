@@ -5432,5 +5432,65 @@ class TestRobotFace(unittest.TestCase):
         self.assertIn(state["face"], ("talk", "quiet"), "跑完要落到说过或没说话")
 
 
+class TestFaceGaze(unittest.TestCase):
+    """眼睛看着"有动静的那一边"。"""
+
+    def _frame(self, root: Path, name: str, spot: int):
+        import subprocess
+
+        path = root / name
+        subprocess.run(
+            ["convert", "-size", "320x240", "xc:#202020", "-fill", "#e0e0e0",
+             "-draw", f"circle {spot},120 {spot},80", str(path)],
+            check=True, capture_output=True,
+        )
+        return path
+
+    def _decoder(self) -> str:
+        import shutil
+
+        return shutil.which("convert") or shutil.which("ffmpeg") or ""
+
+    def test_a_change_on_the_left_pulls_the_gaze_left(self) -> None:
+        decoder = self._decoder()
+        if not decoder:
+            self.skipTest("没有可用的图像解码器")
+        from ppcat.face import gaze_from_frames
+
+        root = _tmpdir()
+        base = self._frame(root, "base.png", 160)
+        left = self._frame(root, "left.png", 80)
+        right = self._frame(root, "right.png", 240)
+
+        left_gaze = gaze_from_frames(base, left, decoder=decoder)
+        right_gaze = gaze_from_frames(base, right, decoder=decoder)
+        self.assertIsNotNone(left_gaze)
+        self.assertIsNotNone(right_gaze)
+        self.assertLess(left_gaze, 0, "左边有变化，眼睛该往左")
+        self.assertGreater(right_gaze, 0, "右边有变化，眼睛该往右")
+
+    def test_no_decoder_is_not_a_crash(self) -> None:
+        from ppcat.face import gaze_from_frames
+
+        self.assertIsNone(gaze_from_frames(None, Path("/nonexistent.png"), decoder="/no/such/tool"))
+
+    def test_gaze_is_clamped_to_the_unit_range(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        face.show("notice", gaze=-9)
+        self.assertGreaterEqual(face.snapshot()["gaze"], -1.0)
+        face.show("notice", gaze=9)
+        self.assertLessEqual(face.snapshot()["gaze"], 1.0)
+
+    def test_the_page_knows_how_to_pet_and_how_to_look(self) -> None:
+        from ppcat.face import PAGE
+
+        self.assertIn("--gaze", PAGE, "眼睛要有可偏移的变量")
+        self.assertIn("petUntil", PAGE, "点屏幕要能摸头")
+        self.assertIn("body.happy", PAGE)
+        self.assertIn("animationDuration", PAGE, "嘴型要跟着字数走")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

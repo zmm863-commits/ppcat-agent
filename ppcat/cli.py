@@ -762,6 +762,7 @@ def cmd_device(args: argparse.Namespace) -> int:
             print(f"[face] 端口 {args.face_port} 起不来：{exc}", file=sys.stderr)
         else:
             config.face_state = state
+            config.gaze_cmd = shutil.which("ffmpeg") or shutil.which("convert") or ""
             print(
                 f"[face] 手机浏览器打开 http://127.0.0.1:{args.face_port}/ "
                 f"就是它的脸（点一下屏幕全屏）",

@@ -19,9 +19,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 
@@ -33,24 +35,34 @@ class Face:
     #: think   在想（调模型那一小会儿）
     #: talk    正在说话
     #: quiet   看过了，决定不说
-    FACES = ("idle", "notice", "think", "talk", "quiet")
+    #: happy   被摸头了
+    FACES = ("idle", "notice", "think", "talk", "quiet", "happy")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._state: dict[str, Any] = {
             "face": "idle",
             "text": "",
+            "gaze": 0.0,      # -1 看左 .. 1 看右
             "seen": 0,
             "spoke": 0,
             "since": 0.0,
         }
 
-    def show(self, face: str | None = None, text: str | None = None, **counters: int) -> None:
+    def show(
+        self,
+        face: str | None = None,
+        text: str | None = None,
+        gaze: float | None = None,
+        **counters: int,
+    ) -> None:
         with self._lock:
             if face in self.FACES:
                 self._state["face"] = face
             if text is not None:
                 self._state["text"] = text[:200]
+            if gaze is not None:
+                self._state["gaze"] = max(-1.0, min(1.0, round(float(gaze), 2)))
             for key, value in counters.items():
                 if key in ("seen", "spoke"):
                     self._state[key] = int(value)
@@ -63,6 +75,63 @@ class Face:
         return data
 
 
+def _gray16(path: Path, decoder: str = "ffmpeg") -> bytes | None:
+    """一帧压成 16x16 灰度，256 字节。没有图像库也能看画面。
+
+    两条路：ffmpeg（手机/Termux 上有，也是 pkg install 的那个）和
+    ImageMagick 的 convert（很多桌面上反而先有它）。都没有就返回 None，
+    眼睛不动——退化成"没有视线"比报错好。
+    """
+    name = Path(decoder).name.lower()
+    if "convert" in name or "magick" in name:
+        command = [decoder, str(path), "-resize", "16x16!", "-colorspace", "Gray",
+                   "-depth", "8", "gray:-"]
+        expected = 256
+    else:
+        command = [decoder, "-v", "error", "-i", str(path), "-vf", "scale=16:16",
+                   "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+        expected = 256
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if len(done.stdout) == expected else None
+
+
+def gaze_from_frames(previous: Path | None, current: Path, decoder: str = "ffmpeg") -> float | None:
+    """画面上"有动静的地方"偏左还是偏右，-1..1。
+
+    这不是人脸检测——没有图像库，也不该为了一个眼神引进一个。
+    用的是前后两帧的灰度差异：人在哪边动，重心就落在哪边。静止的时候
+    退回亮度重心，那只是个粗略的"画面哪半边有东西"。
+
+    看不出来的时候返回 None，调用方就别改眼睛的位置——乱动比不动更像坏了。
+    """
+    now = _gray16(current, decoder)
+    if now is None:
+        return None
+    before = _gray16(previous, decoder) if previous is not None else None
+
+    if before is not None and len(before) == len(now):
+        weights = [abs(a - b) for a, b in zip(before, now)]
+        if sum(weights) < 600:      # 几乎没动，位置没意义
+            weights = list(now)
+    else:
+        weights = list(now)
+
+    total = sum(weights)
+    if total <= 0:
+        return None
+    columns = [0] * 16
+    for index, weight in enumerate(weights):
+        columns[index % 16] += weight
+    column_total = sum(columns)
+    if column_total <= 0:
+        return None
+    center = sum(x * weight for x, weight in enumerate(columns)) / column_total
+    return round((center / 15.0 - 0.5) * 2, 2)
+
+
 PAGE = """<!doctype html>
 <html lang="zh">
 <head>
@@ -70,7 +139,7 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>ppcat</title>
 <style>
-  :root { --ink: #0b0f14; --glow: #6ee7ff; --warm: #ffd166; }
+  :root { --ink: #0b0f14; --glow: #6ee7ff; --warm: #ffd166; --gaze: 0; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { height: 100%; background: var(--ink); overflow: hidden; }
   body {
@@ -80,40 +149,73 @@ PAGE = """<!doctype html>
   }
   body.talk { background: #0d1418; }
   body.quiet { background: #0a0c10; }
+  body.happy { background: #14101a; }
 
   .head {
     position: relative; width: 62vmin; height: 52vmin; border-radius: 18vmin;
     background: radial-gradient(120% 120% at 50% 0%, #16313d 0%, #0e1a22 60%, #0a1218 100%);
     box-shadow: 0 0 18vmin rgba(110, 231, 255, .10), inset 0 0 6vmin rgba(110, 231, 255, .07);
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 5vmin; transition: transform .4s cubic-bezier(.2, .9, .3, 1.4), box-shadow .4s ease;
+    gap: 5vmin; transition: transform .4s cubic-bezier(.2,.9,.3,1.4), box-shadow .4s ease;
   }
-  body.notice .head { transform: scale(1.04); box-shadow: 0 0 26vmin rgba(110, 231, 255, .22), inset 0 0 6vmin rgba(110, 231, 255, .12); }
+  body.notice .head, body.think .head {
+    transform: scale(1.04);
+    box-shadow: 0 0 26vmin rgba(110,231,255,.22), inset 0 0 6vmin rgba(110,231,255,.12);
+  }
+  body.happy .head {
+    box-shadow: 0 0 30vmin rgba(255,209,102,.25), inset 0 0 6vmin rgba(255,209,102,.12);
+    transform: scale(1.03) rotate(-1.2deg);
+  }
 
   .eyes { display: flex; gap: 12vmin; }
   .eye {
-    width: 11vmin; height: 11vmin; border-radius: 50%;
-    background: var(--glow); box-shadow: 0 0 4vmin rgba(110, 231, 255, .55);
-    transition: all .28s cubic-bezier(.2, .9, .3, 1.3);
+    position: relative; width: 11vmin; height: 11vmin; border-radius: 50%;
+    background: var(--glow); box-shadow: 0 0 4vmin rgba(110,231,255,.55);
+    transition: transform .55s cubic-bezier(.2,.9,.3,1.2), width .28s ease, height .28s ease,
+                border-radius .28s ease, background .28s ease;
+    transform: translateX(calc(var(--gaze) * 4.2vmin));
     animation: blink 5.2s infinite;
   }
+  .eye::after {
+    content: ''; position: absolute; width: 2.6vmin; height: 2.6vmin; border-radius: 50%;
+    background: rgba(255,255,255,.85); left: 20%; top: 18%; transition: opacity .3s;
+  }
   @keyframes blink {
-    0%, 92%, 100% { transform: scaleY(1); }
-    95% { transform: scaleY(.08); }
+    0%, 92%, 100% { transform: translateX(calc(var(--gaze) * 4.2vmin)) scaleY(1); }
+    95% { transform: translateX(calc(var(--gaze) * 4.2vmin)) scaleY(.08); }
   }
   body.notice .eye { width: 13vmin; height: 13vmin; animation: none; }
   body.quiet .eye { height: 2.4vmin; border-radius: 2vmin; animation: none; }
-  body.think .eye { animation: none; transform: translateY(-.8vmin) scale(.85); }
+  body.quiet .eye::after { opacity: 0; }
+  body.think .eye {
+    animation: none;
+    transform: translateX(calc(var(--gaze) * 4.2vmin)) translateY(-.8vmin) scale(.85);
+  }
+  body.happy .eye {
+    height: 4.6vmin; border-radius: 3vmin 3vmin 4vmin 4vmin; animation: none;
+    background: var(--warm); box-shadow: 0 0 4.5vmin rgba(255,209,102,.7);
+    transform: translateX(calc(var(--gaze) * 4.2vmin)) rotate(-4deg);
+  }
+  body.happy .eyes .eye:last-child {
+    transform: translateX(calc(var(--gaze) * 4.2vmin)) rotate(4deg);
+  }
+  body.happy .eye::after { opacity: 0; }
 
   .mouth {
     width: 10vmin; height: 3.2vmin; border-radius: 0 0 10vmin 10vmin;
     background: var(--glow); opacity: .75; transition: all .25s ease;
   }
-  body.notice .mouth { width: 4.6vmin; height: 4.6vmin; border-radius: 50%; opacity: .9; }
+  body.notice .mouth, body.think .mouth {
+    width: 4.6vmin; height: 4.6vmin; border-radius: 50%; opacity: .9;
+  }
   body.quiet .mouth { width: 7vmin; height: 1.1vmin; border-radius: 1vmin; opacity: .45; }
+  body.happy .mouth {
+    width: 12vmin; height: 5.4vmin; border-radius: 0 0 12vmin 12vmin;
+    background: var(--warm); opacity: .95;
+  }
   body.talk .mouth {
     width: 7.6vmin; background: var(--warm);
-    animation: talk .34s infinite alternate ease-in-out;
+    animation: talk .18s infinite alternate ease-in-out;
   }
   @keyframes talk { from { height: 1.6vmin; } to { height: 6.4vmin; } }
 
@@ -123,6 +225,7 @@ PAGE = """<!doctype html>
     opacity: 0; transform: translateY(1.2vmin); transition: all .35s ease;
   }
   .caption.on { opacity: 1; transform: translateY(0); }
+  body.happy .caption { color: #ffd9a0; }
 
   .foot {
     position: fixed; bottom: 3vh; font-size: 2.8vmin; letter-spacing: .18em;
@@ -133,44 +236,58 @@ PAGE = """<!doctype html>
 <body class="idle">
   <div class="head">
     <div class="eyes"><div class="eye"></div><div class="eye"></div></div>
-    <div class="mouth"></div>
+    <div class="mouth" id="mouth"></div>
   </div>
   <div class="caption" id="cap"></div>
   <div class="foot" id="foot">ppcat</div>
 <script>
   const cap = document.getElementById('cap');
   const foot = document.getElementById('foot');
+  const mouth = document.getElementById('mouth');
+  const WORDS = { idle:'standby', notice:'looking', think:'thinking', talk:'speaking', quiet:'quiet', happy:'happy' };
   let last = '';
-  const WORDS = { idle: 'standby', notice: 'looking', think: 'thinking', talk: 'speaking', quiet: 'quiet' };
+  let petUntil = 0;
+
+  function syncMouth(text) {
+    if (!text) { mouth.style.animationDuration = ''; return; }
+    const syllables = Math.max(3, Math.min(30, text.length));
+    const each = Math.max(90, Math.min(240, 1800 / syllables));
+    mouth.style.animationDuration = each + 'ms';
+  }
+
+  function paint(face, text) {
+    if (face !== last) {
+      document.body.className = face;
+      last = face;
+      foot.textContent = 'ppcat · ' + (WORDS[face] || face);
+    }
+    if (text) { cap.textContent = text; cap.classList.add('on'); }
+    else { cap.classList.remove('on'); }
+  }
 
   async function tick() {
+    if (Date.now() < petUntil) { setTimeout(tick, 200); return; }
     try {
-      const r = await fetch('/state', { cache: 'no-store' });
-      const s = await r.json();
-      if (s.face !== last) {
-        document.body.className = s.face;
-        last = s.face;
-        foot.textContent = 'ppcat · ' + (WORDS[s.face] || s.face);
-      }
-      if (s.text) {
-        cap.textContent = s.text;
-        cap.classList.add('on');
-      } else {
-        cap.classList.remove('on');
-      }
-      // 说完话 6 秒后把字幕收起来，脸回到 standby
-      if (s.face === 'talk' && s.age > 6) { document.body.className = 'idle'; last = 'idle'; }
+      const res = await fetch('/state', { cache: 'no-store' });
+      const st = await res.json();
+      document.documentElement.style.setProperty('--gaze', st.gaze || 0);
+      paint(st.face, st.text);
+      if (st.face === 'talk') syncMouth(st.text);
+      if (st.face === 'talk' && st.age > 6) paint('idle', '');
     } catch (e) {
       foot.textContent = 'ppcat · offline';
     }
-    setTimeout(tick, 700);
+    setTimeout(tick, 600);
   }
-  tick();
-  // 点一下屏幕全屏（安卓浏览器需要用户手势）
+
   document.body.addEventListener('click', () => {
+    petUntil = Date.now() + 2500;
+    paint('happy', '（蹭了一下）');
     const el = document.documentElement;
-    if (el.requestFullscreen) el.requestFullscreen();
+    if (el.requestFullscreen && !document.fullscreenElement) el.requestFullscreen().catch(() => {});
   });
+
+  tick();
 </script>
 </body>
 </html>

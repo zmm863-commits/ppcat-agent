@@ -215,6 +215,8 @@ class DeviceConfig:
     loudness: float = 0.05
     # 屏幕上那张脸（ppcat.face.Face）。None = 没接屏幕，只在终端里跑。
     face_state: Any = None
+    # 算视线用的 ffmpeg（手机上已装）。空字符串 = 不追人，眼睛不动。
+    gaze_cmd: str = ""
     turns: int = 0                      # 0 = run until stopped
     # A ceiling on frames looked at. `turns` counts triggers, and a long
     # cooldown can mean no trigger for hours; without this a test that asks for
@@ -524,10 +526,10 @@ def run_device(
     stats = DeviceStats()
     face_state = config.face_state       # may be None: no screen attached
 
-    def express(mood: str, text: str | None = None) -> None:
+    def express(mood: str, text: str | None = None, gaze: float | None = None) -> None:
         """Tell the screen what to show. No screen, no call."""
         if face_state is not None:
-            face_state.show(mood, text, seen=stats.triggers, spoke=len(stats.spoken))
+            face_state.show(mood, text, gaze=gaze, seen=stats.triggers, spoke=len(stats.spoken))
 
     def face(symbol: str, note: str = "") -> None:
         """A one-line face on the terminal, so a running device looks alive."""
@@ -537,6 +539,7 @@ def run_device(
         sys.stderr.write("\r\033[K" + line)
         sys.stderr.flush()
     previous: bytes | None = None
+    previous_frame: Path | None = None
     last_spoke = -1e9
 
     while True:
@@ -559,7 +562,13 @@ def run_device(
         picture_changed = changed(previous, current, config.threshold)
         if picture_changed or loudness >= config.loudness:
             face("(⊙_⊙)", "注意到变化")
-            express("notice")
+            # 让眼睛看向"有动静的那一边"。算不出来就不动——乱瞟比不看更像坏了。
+            gaze = None
+            if face_state is not None and config.gaze_cmd:
+                from .face import gaze_from_frames
+
+                gaze = gaze_from_frames(previous_frame, frame.path, decoder=config.gaze_cmd)
+            express("notice", gaze=gaze)
             now = config.clock()
             if now - last_spoke >= config.cooldown:
                 stats.triggers += 1
@@ -605,6 +614,7 @@ def run_device(
                 face("(－_－)", "冷却中")
                 express("quiet")
         previous = current
+        previous_frame = frame.path
 
         if config.turns and stats.triggers >= config.turns:
             say(f"\n[device] 完成 {stats.triggers} 次触发，退出")
