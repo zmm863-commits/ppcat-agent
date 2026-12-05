@@ -787,7 +787,7 @@ def cmd_device(args: argparse.Namespace) -> int:
             print(f"[face] 端口 {args.face_port} 起不来：{exc}", file=sys.stderr)
         else:
             config.face_state = state
-            config.gaze_cmd = shutil.which("ffmpeg") or shutil.which("convert") or ""
+            config.gaze_cmd = face_module.image_decoder()
             url = f"http://127.0.0.1:{args.face_port}/"
             if args.face_host not in ("127.0.0.1", "localhost"):
                 # 局域网能看 = 同一 WiFi 下任何人都能看它的脸、也能给它发话。

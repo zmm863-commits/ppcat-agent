@@ -5457,18 +5457,18 @@ class TestFaceGaze(unittest.TestCase):
     def _frame(self, root: Path, name: str, spot: int):
         import subprocess
 
+        decoder = self._decoder()
         path = root / name
-        subprocess.run(
-            ["convert", "-size", "320x240", "xc:#202020", "-fill", "#e0e0e0",
-             "-draw", f"circle {spot},120 {spot},80", str(path)],
-            check=True, capture_output=True,
-        )
+        command = [str(decoder), "-size", "320x240", "xc:#202020", "-fill", "#e0e0e0",
+                   "-draw", f"circle {spot},120 {spot},80", str(path)]
+        subprocess.run(command, check=True, capture_output=True)
         return path
 
     def _decoder(self) -> str:
-        import shutil
+        # 别自己拼路径：Windows 自带的 convert.exe 是磁盘工具，不是 ImageMagick
+        from ppcat.face import image_decoder
 
-        return shutil.which("convert") or shutil.which("ffmpeg") or ""
+        return image_decoder()
 
     def test_a_change_on_the_left_pulls_the_gaze_left(self) -> None:
         decoder = self._decoder()
@@ -5487,6 +5487,17 @@ class TestFaceGaze(unittest.TestCase):
         self.assertIsNotNone(right_gaze)
         self.assertLess(left_gaze, 0, "左边有变化，眼睛该往左")
         self.assertGreater(right_gaze, 0, "右边有变化，眼睛该往右")
+
+    def test_windows_convert_is_not_mistaken_for_imagemagick(self) -> None:
+        """Windows 自带的 convert.exe 是磁盘工具，拿去解码图片会 exit 4。"""
+        import sys as _sys
+        from unittest import mock
+
+        from ppcat import face
+
+        with mock.patch.object(_sys, "platform", "win32"):
+            with mock.patch.object(face.shutil, "which", side_effect=lambda n: "/usr/bin/" + n):
+                self.assertEqual(face.image_decoder(), "/usr/bin/ffmpeg")
 
     def test_no_decoder_is_not_a_crash(self) -> None:
         from ppcat.face import gaze_from_frames

@@ -19,7 +19,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,6 +98,26 @@ class Face:
             data = dict(self._state)
         data["age"] = round(time.time() - data["since"], 1)
         return data
+
+
+def image_decoder() -> str:
+    """找一个能解码图片的可执行文件，找不到就返回空串。
+
+    两个坑：
+    - Windows 自带 `convert.exe`，那是磁盘格式转换工具，不是 ImageMagick；
+      拿它去解码图片会直接失败（exit 4）。
+    - ImageMagick 7 把命令改成了 `magick`，`convert` 只是兼容别名。
+
+    所以 `convert` 要验一下它认不认 `-version`，Windows 上干脆跳过。
+    """
+    for name in ("ffmpeg", "magick", "convert"):
+        path = shutil.which(name)
+        if not path:
+            continue
+        if name == "convert" and sys.platform.startswith("win"):
+            continue
+        return path
+    return ""
 
 
 def _gray16(path: Path, decoder: str = "ffmpeg") -> bytes | None:
