@@ -321,6 +321,10 @@ PAGE = """<!doctype html>
   .row { display: flex; flex-direction: column; gap: 1.6vmin; }
   .row label { color: #8fb6c4; font-size: 3.6vmin; }
   .row input[type=range] { width: 100%; accent-color: var(--glow); }
+  .row .txt {
+    width: 100%; padding: 2.2vmin 3vmin; border-radius: 4vmin; font-size: 3.8vmin;
+    border: 1px solid rgba(110,231,255,.3); background: rgba(14,26,34,.85); color: #dff4ff;
+  }
   .row .val { color: var(--glow); font-size: 3.4vmin; }
   .seg { display: flex; gap: 2vmin; }
   .seg button {
@@ -372,6 +376,10 @@ PAGE = """<!doctype html>
       <input id="rate" type="range" min="0.6" max="1.4" step="0.05" value="0.95">
     </div>
     <div class="row">
+      <label>叫它什么（听到就会应答，逗号分隔）</label>
+      <input id="wake" type="text" class="txt" placeholder="泡泡猫,猫猫">
+    </div>
+    <div class="row">
       <label>话多话少</label>
       <div class="seg">
         <button data-chatty="0">克制</button>
@@ -386,7 +394,7 @@ PAGE = """<!doctype html>
     <input id="sayin" type="text" placeholder="跟它说句话…" autocomplete="off">
     <button id="saygo">说</button>
   </div>
-  <div class="foot" id="foot">ppcat</div>
+  <div class="foot" id="foot">泡泡猫</div>
 <script>
   const cap = document.getElementById('cap');
   const foot = document.getElementById('foot');
@@ -406,7 +414,7 @@ PAGE = """<!doctype html>
     if (face !== last) {
       document.body.className = face;
       last = face;
-      foot.textContent = 'ppcat · ' + (WORDS[face] || face);
+      foot.textContent = '泡泡猫 · ' + (WORDS[face] || face);
     }
     if (text) { cap.textContent = text; cap.classList.add('on'); }
     else { cap.classList.remove('on'); }
@@ -422,7 +430,7 @@ PAGE = """<!doctype html>
       if (st.face === 'talk') syncMouth(st.text);
       if (st.face === 'talk' && st.age > 6) paint('idle', '');
     } catch (e) {
-      foot.textContent = 'ppcat · offline';
+      foot.textContent = '泡泡猫 · 断开了';
     }
     setTimeout(tick, 600);
   }
@@ -438,7 +446,7 @@ PAGE = """<!doctype html>
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text }),
       });
-    } catch (e) { foot.textContent = 'ppcat · offline'; }
+    } catch (e) { foot.textContent = '泡泡猫 · 断开了'; }
   }
   document.getElementById('saygo').addEventListener('click', (event) => {
     event.stopPropagation();
@@ -462,6 +470,30 @@ PAGE = """<!doctype html>
   let recognizer = null;
   let restartAt = 0;
 
+  // ── 唤醒词 ────────────────────────────────────────────────
+  // 一直听，但只有叫了名字才应答。否则屋子里的每句话它都要接一句。
+  let wakeWords = ['泡泡猫', '泡泡毛', '跑跑猫', '泡泡喵', '猫猫'];
+  let awakeFor = 60;
+  let awakeUntil = 0;
+
+  function stripPunct(text) {
+    return String(text || '').replace(/[\s，。、！？,.!?~～「」“”"']/g, '');
+  }
+
+  function matchWake(text) {
+    const bare = stripPunct(text);
+    for (const word of wakeWords) {
+      const key = stripPunct(word);
+      if (!key) continue;
+      const at = bare.indexOf(key);
+      if (at >= 0) {
+        // 名字后面剩下的才是真正要它做的事
+        return bare.slice(at + key.length);
+      }
+    }
+    return null;
+  }
+
   async function sendText(text) {
     const body = String(text || '').trim();
     if (!body) return;
@@ -471,7 +503,7 @@ PAGE = """<!doctype html>
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: body }),
       });
-    } catch (e) { foot.textContent = 'ppcat · offline'; }
+    } catch (e) { foot.textContent = '泡泡猫 · 断开了'; }
   }
 
   function startListening() {
@@ -489,14 +521,28 @@ PAGE = """<!doctype html>
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         if (!event.results[i].isFinal) continue;
         const said = String(event.results[i][0].transcript || '').trim();
-        if (said) sendText(said);
+        if (!said) continue;
+        const rest = matchWake(said);
+        if (rest !== null) {
+          // 叫了名字：这一刻起进入对话，之后的话都会送进去
+          awakeUntil = Date.now() + awakeFor * 1000;
+          foot.textContent = '泡泡猫 · 我在听';
+          sendText(rest ? rest : '（叫了你一声）');
+          continue;
+        }
+        if (Date.now() < awakeUntil) {
+          // 刚被叫过，这句是接着说的
+          awakeUntil = Date.now() + awakeFor * 1000;
+          sendText(said);
+        }
+        // 没叫名字、也不在唤醒期：忽略。屋里的话不该被它每条都接。
       }
     };
     recognizer.onerror = (event) => {
       const why = event.error || 'error';
       // no-speech 是正常的（一直没人说话），不理它，继续听
       if (why === 'no-speech' || why === 'aborted') return;
-      foot.textContent = 'ppcat · 没听清（' + why + '）';
+      foot.textContent = '泡泡猫 · 没听清（' + why + '）';
     };
     recognizer.onend = () => {
       if (!listening) return;
@@ -536,6 +582,11 @@ PAGE = """<!doctype html>
 
   function paintSettings(st) {
     if (!st) return;
+    if (st.wake_words) {
+      wakeWords = String(st.wake_words).split(/[,，]/).map((w) => w.trim()).filter(Boolean);
+    }
+    if (st.awake_for) awakeFor = Number(st.awake_for);
+    if (st.wake_words !== undefined) document.getElementById('wake').value = st.wake_words;
     if (st.pitch !== undefined) { pitch.value = st.pitch; document.getElementById('pitchv').textContent = Number(st.pitch).toFixed(2); }
     if (st.rate !== undefined) { rate.value = st.rate; document.getElementById('ratev').textContent = Number(st.rate).toFixed(2); }
     if (st.chatty !== undefined) {
@@ -560,7 +611,7 @@ PAGE = """<!doctype html>
         body: JSON.stringify(changes),
       });
       paintSettings(await res.json());
-    } catch (e) { foot.textContent = 'ppcat · 没保存上'; }
+    } catch (e) { foot.textContent = '泡泡猫 · 没保存上'; }
   }
 
   document.getElementById('gear').addEventListener('click', (event) => {
@@ -584,6 +635,9 @@ PAGE = """<!doctype html>
     document.getElementById('ratev').textContent = Number(rate.value).toFixed(2);
   });
   rate.addEventListener('change', () => saveSettings({ rate: Number(rate.value) }));
+  const wakeInput = document.getElementById('wake');
+  wakeInput.addEventListener('change', () => saveSettings({ wake_words: wakeInput.value }));
+  wakeInput.addEventListener('click', (event) => event.stopPropagation());
   document.querySelectorAll('.seg button').forEach((button) => {
     button.addEventListener('click', (event) => {
       event.stopPropagation();
@@ -593,6 +647,7 @@ PAGE = """<!doctype html>
 
   document.body.addEventListener('click', (event) => {
     if (event.target.closest('.say')) return;
+    if (event.target.closest('.panel')) return;
     if (panel.classList.contains('on')) return;
     // 第一次点屏幕（通常是为了全屏）就顺手开始听，之后不用再碰麦克风
     if (SR && !listening) startListening();

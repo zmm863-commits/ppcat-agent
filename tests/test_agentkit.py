@@ -6025,6 +6025,43 @@ class TestSpeechToText(unittest.TestCase):
 
 
 
+class TestWakeWord(unittest.TestCase):
+    """叫名字才应答——不然屋里每句话它都要接一句。"""
+
+    def test_the_default_wake_word_is_the_robot_name(self) -> None:
+        from ppcat.settings import DEFAULTS
+
+        self.assertIn("泡泡猫", DEFAULTS["wake_words"])
+        self.assertIn("猫猫", DEFAULTS["wake_words"], "顺口叫一声也要能应")
+
+    def test_it_knows_its_own_name(self) -> None:
+        from ppcat.device import DEVICE_PERSONA
+
+        self.assertIn("泡泡猫", DEVICE_PERSONA)
+        self.assertIn("叫你", DEVICE_PERSONA, "得知道被叫名字是在叫自己")
+
+    def test_wake_words_are_clipped_not_polluted(self) -> None:
+        from ppcat.settings import DEFAULTS, clamp, load
+
+        self.assertEqual(clamp("wake_words", "  小猫咪  "), "小猫咪")
+        self.assertEqual(clamp("wake_words", ""), DEFAULTS["wake_words"], "清空要回到默认")
+
+        root = _tmpdir()
+        path = root / "device.json"
+        path.write_text('{"wake_words": "猫猫", "pitch": 1.6}', encoding="utf-8")
+        settings = load(path)
+        self.assertEqual(settings["wake_words"], "猫猫")
+        self.assertEqual(settings["pitch"], 1.6)
+
+    def test_the_page_only_answers_after_its_name(self) -> None:
+        from ppcat.face import PAGE
+
+        self.assertIn("matchWake", PAGE)
+        self.assertIn("awakeUntil", PAGE)
+        self.assertIn("泡泡猫", PAGE, "屏幕上要写着它的名字")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

@@ -32,7 +32,14 @@ DEFAULTS: dict[str, Any] = {
     "interval": 2.0,
     # 说完一句之后静默多久
     "cooldown": 12.0,
+    # 叫它这个名字就是在叫它。语音识别会听错，所以放几个常见变体。
+    "wake_words": "泡泡猫,泡泡毛,跑跑猫,泡泡喵,猫猫",
+    # 叫醒之后多久内不用再叫（秒）
+    "awake_for": 60.0,
 }
+
+# 这几项是文字，不做数值夹取
+TEXT_KEYS = ("wake_words",)
 
 LIMITS: dict[str, tuple[float, float]] = {
     "pitch": (0.6, 2.0),
@@ -46,6 +53,9 @@ LIMITS: dict[str, tuple[float, float]] = {
 def clamp(key: str, value: Any) -> Any:
     """把用户输入夹到能用的范围里。改坏了不该让设备行为变得莫名其妙。"""
     low, high = LIMITS.get(key, (None, None))
+    if key in TEXT_KEYS:
+        text = str(value or "").strip()
+        return text[:120] or DEFAULTS.get(key, "")
     if key == "chatty":
         try:
             return max(int(low), min(int(high), int(value)))
