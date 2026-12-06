@@ -560,7 +560,11 @@ def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: flo
         *CHATTY_LINES.get(int(chatty), CHATTY_LINES[1]),
     ]
     if heard:
-        lines.insert(1, f"有人说了句话，你听见的是：「{heard}」。先回应这句话，再看画面。")
+        lines.insert(
+            1,
+            f"有人对你说：「{heard}」。用 speak 说一句话回应他"
+            f"（这是唯一能出声的方式），必要时再看画面。",
+        )
     if int(chatty) >= 1:
         lines.insert(2, "- 你是个爱说话的人，一句话讲得不冷淡、带点自己的看法")
     if said:
@@ -613,7 +617,19 @@ def run_device(
             express("notice", typed)
             started = config.clock()
             try:
-                agent.log.append("user.message", {"text": typed}, durable=True)
+                # 只说"用户说：xxx"的话，模型会直接用文字回——文字没人听得见。
+                # device 模式里唯一能被听见的出口是 speak 工具，所以必须点名要求。
+                agent.log.append(
+                    "user.message",
+                    {
+                        "text": (
+                            f"有人对你说：「{typed}」\n"
+                            "用 speak 说一句话回应他（这是唯一能出声的方式），"
+                            "说完就结束这一轮，不要再调用别的工具。"
+                        )
+                    },
+                    durable=True,
+                )
                 agent.run(None)
             except Exception as exc:  # noqa: BLE001 - 一句话失败不该让设备停
                 stats.errors += 1

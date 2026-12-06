@@ -5764,7 +5764,8 @@ class TestTalkingToIt(unittest.TestCase):
         )
         stats = run_device(FakeAgent(), config)
         self.assertEqual(stats.typed, 1)
-        self.assertEqual(seen, ["你在看什么"], "打字要说进对话里，不是拍照")
+        self.assertIn("你在看什么", seen[0], "打字要说进对话里，不是拍照")
+        self.assertIn("speak", seen[0], "必须点名要求它用 speak——文字没人听得见")
 
     def test_the_page_has_a_mic_button_and_a_text_box(self) -> None:
         from ppcat.face import PAGE
@@ -6006,6 +6007,7 @@ class TestSpeechToText(unittest.TestCase):
 
         self.assertEqual(stats.understood, 1, "第二帧该听清一句话")
         self.assertIn("你在看什么", seen[-1], "听到的话要进提示词")
+        self.assertIn("speak", seen[-1], "要让它说出来，不是打字回")
 
     def test_the_recognizer_is_built_from_arguments(self) -> None:
         from argparse import Namespace
