@@ -5773,6 +5773,22 @@ class TestTalkingToIt(unittest.TestCase):
         self.assertIn('id="mic"', PAGE)
         self.assertIn("webkitSpeechRecognition", PAGE, "语音走浏览器自带识别，不要 key")
 
+    def test_listening_is_continuous_not_one_shot(self) -> None:
+        """用户要的是"我说话它就该听见"，不是"我点一下它听一句"。"""
+        from ppcat.face import PAGE
+
+        self.assertIn("continuous = true", PAGE, "必须常开监听")
+        self.assertIn("startListening", PAGE)
+        self.assertIn("recognizer.onend", PAGE, "浏览器自己停了要能自动重启")
+        self.assertIn("no-speech", PAGE, "没人说话是正常情况，别当成错误")
+
+    def test_tapping_the_screen_starts_listening(self) -> None:
+        """点屏幕全屏的时候顺手开始听，用户不用再找麦克风按钮。"""
+        from ppcat.face import PAGE
+
+        click_block = PAGE.split("document.body.addEventListener('click'", 1)[1][:600]
+        self.assertIn("startListening", click_block)
+
 
 
 class TestRaspberryPiWiring(unittest.TestCase):

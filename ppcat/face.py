@@ -450,37 +450,80 @@ PAGE = """<!doctype html>
   });
   document.getElementById('sayin').addEventListener('click', (event) => event.stopPropagation());
 
-  // 语音输入：用浏览器自带的识别（Chrome 的 Web Speech API），不花钱、不要 key。
-  // 浏览器不支持就把按钮藏起来——打字永远是保底。
+  // 语音输入：用浏览器自带的识别（Web Speech API），不花钱、不要 key。
+  //
+  // 设计要点：点一次之后**一直听**，不是"点一次识别一句"。
+  // 浏览器出于安全必须由用户手势启动第一次，但启动之后可以 continuous
+  // 一直收音，断了自动重启——之后人说话就会被识别，不用再碰屏幕。
+  // 不支持就把按钮藏起来，打字永远是保底。
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const mic = document.getElementById('mic');
+  let listening = false;
+  let recognizer = null;
+  let restartAt = 0;
+
+  async function sendText(text) {
+    const body = String(text || '').trim();
+    if (!body) return;
+    paint('notice', body);
+    try {
+      await fetch('/say', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: body }),
+      });
+    } catch (e) { foot.textContent = 'ppcat · offline'; }
+  }
+
+  function startListening() {
+    if (!SR || listening) return;
+    listening = true;
+    mic.classList.add('listening');
+    paint('notice', '（在听，直接说）');
+
+    recognizer = new SR();
+    recognizer.lang = 'zh-CN';
+    recognizer.continuous = true;
+    recognizer.interimResults = false;
+    recognizer.maxAlternatives = 1;
+    recognizer.onresult = (event) => {
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        if (!event.results[i].isFinal) continue;
+        const said = String(event.results[i][0].transcript || '').trim();
+        if (said) sendText(said);
+      }
+    };
+    recognizer.onerror = (event) => {
+      const why = event.error || 'error';
+      // no-speech 是正常的（一直没人说话），不理它，继续听
+      if (why === 'no-speech' || why === 'aborted') return;
+      foot.textContent = 'ppcat · 没听清（' + why + '）';
+    };
+    recognizer.onend = () => {
+      if (!listening) return;
+      // 浏览器会自己停（静音超时/切后台），停完隔一会儿再开
+      const wait = Math.max(300, restartAt - Date.now());
+      restartAt = Date.now() + 1200;
+      setTimeout(() => {
+        if (!listening) return;
+        try { recognizer.start(); } catch (e) { /* 已经在跑 */ }
+      }, wait);
+    };
+    try { recognizer.start(); } catch (e) { listening = false; mic.classList.remove('listening'); }
+  }
+
+  function stopListening() {
+    listening = false;
+    mic.classList.remove('listening');
+    if (recognizer) { try { recognizer.stop(); } catch (e) { /* 已经停了 */ } }
+    paint('idle', '');
+  }
+
   if (SR) {
     mic.style.display = 'block';
-    let hearing = false;
-    mic.addEventListener('click', async (event) => {
+    mic.title = '点一下开始一直听（再点停止）';
+    mic.addEventListener('click', (event) => {
       event.stopPropagation();
-      if (hearing) return;
-      hearing = true;
-      mic.classList.add('listening');
-      paint('notice', '（在听…）');
-      const rec = new SR();
-      rec.lang = 'zh-CN';
-      rec.interimResults = false;
-      rec.maxAlternatives = 1;
-      rec.onresult = (e) => {
-        const text = e.results[0][0].transcript;
-        const input = document.getElementById('sayin');
-        input.value = text;
-        send();
-      };
-      rec.onerror = (e) => {
-        foot.textContent = 'ppcat · 没听清（' + (e.error || 'error') + '）';
-      };
-      rec.onend = () => {
-        hearing = false;
-        mic.classList.remove('listening');
-      };
-      try { rec.start(); } catch (err) { hearing = false; mic.classList.remove('listening'); }
+      if (listening) stopListening(); else startListening();
     });
   }
 
@@ -551,6 +594,8 @@ PAGE = """<!doctype html>
   document.body.addEventListener('click', (event) => {
     if (event.target.closest('.say')) return;
     if (panel.classList.contains('on')) return;
+    // 第一次点屏幕（通常是为了全屏）就顺手开始听，之后不用再碰麦克风
+    if (SR && !listening) startListening();
     petUntil = Date.now() + 2500;
     paint('happy', '（蹭了一下）');
     const el = document.documentElement;
