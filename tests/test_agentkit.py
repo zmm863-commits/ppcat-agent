@@ -6031,8 +6031,19 @@ class TestWakeWord(unittest.TestCase):
     def test_the_default_wake_word_is_the_robot_name(self) -> None:
         from ppcat.settings import DEFAULTS
 
-        self.assertIn("泡泡猫", DEFAULTS["wake_words"])
-        self.assertIn("猫猫", DEFAULTS["wake_words"], "顺口叫一声也要能应")
+        words = DEFAULTS["wake_words"].split(",")
+        self.assertIn("泡泡猫", words)
+        self.assertIn("猫猫", words, "顺口叫一声也要能应")
+        self.assertGreaterEqual(len(words), 10, "识别会听错，要多准备几种叫法")
+
+    def test_the_variants_cover_the_usual_mishearings(self) -> None:
+        """语音识别最常见的错法：声母韵母相近的字。"""
+        from ppcat.settings import DEFAULTS
+
+        words = DEFAULTS["wake_words"].split(",")
+        for heard in ("泡泡毛", "泡泡喵", "泡泡帽", "跑跑猫", "泡泡猫猫"):
+            self.assertIn(heard, words, f"{heard} 是常见的听错结果，该能应")
+        self.assertNotIn("猫", words, "单字太容易误触发，别收")
 
     def test_it_knows_its_own_name(self) -> None:
         from ppcat.device import DEVICE_PERSONA

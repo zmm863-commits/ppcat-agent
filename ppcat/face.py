@@ -321,6 +321,7 @@ PAGE = """<!doctype html>
   .row { display: flex; flex-direction: column; gap: 1.6vmin; }
   .row label { color: #8fb6c4; font-size: 3.6vmin; }
   .row input[type=range] { width: 100%; accent-color: var(--glow); }
+  .hint { font-size: 3vmin; color: #4a6b78; line-height: 1.5; }
   .row .txt {
     width: 100%; padding: 2.2vmin 3vmin; border-radius: 4vmin; font-size: 3.8vmin;
     border: 1px solid rgba(110,231,255,.3); background: rgba(14,26,34,.85); color: #dff4ff;
@@ -377,7 +378,8 @@ PAGE = """<!doctype html>
     </div>
     <div class="row">
       <label>叫它什么（听到就会应答，逗号分隔）</label>
-      <input id="wake" type="text" class="txt" placeholder="泡泡猫,猫猫">
+      <input id="wake" type="text" class="txt" placeholder="泡泡猫,泡泡毛,猫猫">
+      <div class="hint" id="wakehint"></div>
     </div>
     <div class="row">
       <label>话多话少</label>
@@ -472,7 +474,9 @@ PAGE = """<!doctype html>
 
   // ── 唤醒词 ────────────────────────────────────────────────
   // 一直听，但只有叫了名字才应答。否则屋子里的每句话它都要接一句。
-  let wakeWords = ['泡泡猫', '泡泡毛', '跑跑猫', '泡泡喵', '猫猫'];
+  // 服务端会覆盖；这里放一份同样的默认，页面刚打开还没拿到设置时也能用
+  let wakeWords = ['泡泡猫', '泡泡毛', '泡泡喵', '泡泡帽', '泡泡矛', '泡泡茅',
+                   '跑跑猫', '抱抱猫', '胖胖猫', '泡泡猫猫', '猫猫'];
   let awakeFor = 60;
   let awakeUntil = 0;
 
@@ -482,16 +486,19 @@ PAGE = """<!doctype html>
 
   function matchWake(text) {
     const bare = stripPunct(text);
+    let best = null;
     for (const word of wakeWords) {
       const key = stripPunct(word);
       if (!key) continue;
       const at = bare.indexOf(key);
-      if (at >= 0) {
-        // 名字后面剩下的才是真正要它做的事
-        return bare.slice(at + key.length);
+      if (at < 0) continue;
+      // 名字后面剩下的才是真正要它做的事；取最长的那个匹配，剩下的才干净
+      const rest = bare.slice(at + key.length);
+      if (best === null || key.length > best.keyLength) {
+        best = { rest: rest, keyLength: key.length };
       }
     }
-    return null;
+    return best ? best.rest : null;
   }
 
   async function sendText(text) {
@@ -586,7 +593,12 @@ PAGE = """<!doctype html>
       wakeWords = String(st.wake_words).split(/[,，]/).map((w) => w.trim()).filter(Boolean);
     }
     if (st.awake_for) awakeFor = Number(st.awake_for);
-    if (st.wake_words !== undefined) document.getElementById('wake').value = st.wake_words;
+    if (st.wake_words !== undefined) {
+      document.getElementById('wake').value = st.wake_words;
+      const list = String(st.wake_words).split(/[,，]/).filter(Boolean);
+      document.getElementById('wakehint').textContent =
+        '现在会应这 ' + list.length + ' 种叫法。识别不准时，把它听成的那个词加进来。';
+    }
     if (st.pitch !== undefined) { pitch.value = st.pitch; document.getElementById('pitchv').textContent = Number(st.pitch).toFixed(2); }
     if (st.rate !== undefined) { rate.value = st.rate; document.getElementById('ratev').textContent = Number(st.rate).toFixed(2); }
     if (st.chatty !== undefined) {
