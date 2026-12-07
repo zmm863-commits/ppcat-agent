@@ -38,7 +38,13 @@ class Face:
     #: talk    正在说话
     #: quiet   看过了，决定不说
     #: happy   被摸头了
-    FACES = ("idle", "notice", "think", "talk", "quiet", "happy")
+    #: surprised 被吓了一跳／看到了怪东西
+    #: sad       被说难过了
+    #: shy       被夸了
+    #: sleepy    很久没人理
+    #: wink      打招呼
+    FACES = ("idle", "notice", "think", "talk", "quiet", "happy",
+             "surprised", "sad", "shy", "sleepy", "wink")
 
     def __init__(self, settings_path: Path | None = None) -> None:
         self._lock = threading.Lock()
@@ -106,6 +112,11 @@ class Face:
             return
         with self._lock:
             self._typed.append(body)
+
+    def pending(self) -> bool:
+        """有没有人正在跟我说话。只看不取——用来决定要不要提前醒。"""
+        with self._lock:
+            return bool(self._typed)
 
     def take_typed(self) -> str:
         """取走一条用户输入。没有就返回空串。"""
@@ -260,9 +271,26 @@ PAGE = """<!doctype html>
   body.notice .eye { width: 13vmin; height: 13vmin; animation: none; }
   body.quiet .eye { height: 2.4vmin; border-radius: 2vmin; animation: none; }
   body.quiet .eye::after { opacity: 0; }
+  /* 思考：眼睛压成半闭、视线往上飘，头上冒三个点 */
   body.think .eye {
+    height: 3.4vmin; width: 9.6vmin; border-radius: 5vmin 5vmin 1.6vmin 1.6vmin;
     animation: none;
-    transform: translateX(calc(var(--gaze) * 4.2vmin)) translateY(-.8vmin) scale(.85);
+    transform: translateX(calc(var(--gaze) * 4.2vmin + 1.2vmin)) translateY(-1.2vmin);
+  }
+  body.think .eye::after { opacity: 0; }
+  body.think .mouth { width: 3.2vmin; height: 1.1vmin; border-radius: 3vmin; opacity: .5; }
+  body.think .head { transform: scale(.98) rotate(-1.5deg); }
+  .dots { display: none; position: absolute; top: 7vmin; right: 9vmin; gap: 1.4vmin; }
+  body.think .dots { display: flex; }
+  .dots i {
+    width: 1.8vmin; height: 1.8vmin; border-radius: 50%; background: var(--glow);
+    animation: dotpulse 1.4s infinite ease-in-out;
+  }
+  .dots i:nth-child(2) { animation-delay: .22s; }
+  .dots i:nth-child(3) { animation-delay: .44s; }
+  @keyframes dotpulse {
+    0%, 100% { opacity: .25; transform: translateY(0); }
+    50% { opacity: 1; transform: translateY(-1.2vmin); }
   }
   body.happy .eye {
     height: 4.6vmin; border-radius: 3vmin 3vmin 4vmin 4vmin; animation: none;
@@ -273,6 +301,61 @@ PAGE = """<!doctype html>
     transform: translateX(calc(var(--gaze) * 4.2vmin)) rotate(4deg);
   }
   body.happy .eye::after { opacity: 0; }
+
+  /* ── 多出来的五张脸 ──────────────────────────────────────── */
+
+  /* 惊讶：眼睛变圆变大，嘴缩成一个小圆 */
+  body.surprised .eye {
+    width: 14vmin; height: 14vmin; border-radius: 50%; animation: none;
+    background: #d9a8ff; box-shadow: 0 0 5vmin rgba(190,120,255,.8);
+  }
+  body.surprised .eye::after { opacity: .9; }
+  body.surprised .mouth { width: 4.6vmin; height: 4.6vmin; border-radius: 50%; }
+  body.surprised .head {
+    box-shadow: 0 0 30vmin rgba(190,120,255,.22), inset 0 0 6vmin rgba(190,120,255,.12);
+    transform: scale(1.05);
+  }
+
+  /* 难过：眼睛压扁下垂，嘴向下弯 */
+  /* 难过：眼睛压扁、下垂，嘴向下弯。
+     用 transform 缩放而不是改 width/height——后者在这里不知被谁盖住了，
+     同一块里 background 生效、尺寸却不生效，改成 scaleY 就稳。 */
+  body.sad .eye {
+    transform: translateX(calc(var(--gaze) * 4.2vmin)) translateY(.9vmin) scaleY(.18);
+    border-radius: 6vmin; animation: none;
+    background: #6fa8c8; box-shadow: 0 0 3vmin rgba(90,150,190,.6);
+  }
+  body.sad .eye::after { opacity: 0; }
+  body.sad .mouth { width: 4.6vmin; height: 2.2vmin; border-radius: 4vmin 4vmin 0 0; }
+  body.sad .head { transform: scale(.97) translateY(1vmin); }
+
+  /* 害羞：眼睛眯成月牙，粉色 */
+  body.shy .eye {
+    width: 5.6vmin; height: 1.5vmin; border-radius: 3vmin 3vmin 0 0; animation: none;
+    background: #ff9ec4; box-shadow: 0 0 3.6vmin rgba(255,140,180,.75);
+  }
+  body.shy .eye::after { opacity: 0; }
+  body.shy .mouth { width: 3.6vmin; height: 1.7vmin; border-radius: 0 0 3vmin 3vmin; }
+  body.shy .head {
+    box-shadow: 0 0 26vmin rgba(255,150,180,.2), inset 0 0 6vmin rgba(255,150,180,.1);
+    transform: scale(1.02) rotate(-2deg);
+  }
+
+  /* 困：眼睛细成一条线，头往下沉 */
+  body.sleepy .eye {
+    width: 5.8vmin; height: 1vmin; border-radius: 2vmin; animation: none;
+    background: #4a7a90; box-shadow: 0 0 2vmin rgba(70,120,140,.5);
+  }
+  body.sleepy .eye::after { opacity: 0; }
+  body.sleepy .mouth { width: 2.8vmin; height: 1.2vmin; }
+  body.sleepy .head { transform: scale(.96) translateY(1.6vmin) rotate(-1deg); }
+
+  /* 眨眼打招呼：闭一只 */
+  body.wink .eye:first-child {
+    height: 1.1vmin; width: 5.6vmin; border-radius: 2vmin; animation: none;
+  }
+  body.wink .eye:first-child::after { opacity: 0; }
+  body.wink .mouth { width: 8vmin; height: 4vmin; border-radius: 0 0 8vmin 8vmin; }
 
   .mouth {
     width: 10vmin; height: 3.2vmin; border-radius: 0 0 10vmin 10vmin;
@@ -363,6 +446,7 @@ PAGE = """<!doctype html>
   <div class="head">
     <div class="eyes"><div class="eye"></div><div class="eye"></div></div>
     <div class="mouth" id="mouth"></div>
+    <div class="dots"><i></i><i></i><i></i></div>
   </div>
   <div class="caption" id="cap"></div>
   <button id="gear" title="设置">⚙</button>
@@ -401,6 +485,13 @@ PAGE = """<!doctype html>
   const cap = document.getElementById('cap');
   const foot = document.getElementById('foot');
   const mouth = document.getElementById('mouth');
+  const MOODS = {
+    surprised: '咦？！',
+    sad: '唔…',
+    shy: '诶嘿',
+    sleepy: '困…',
+    wink: '嗨',
+  };
   const WORDS = { idle:'standby', notice:'looking', think:'thinking', talk:'speaking', quiet:'quiet', happy:'happy' };
   let last = '';
   let petUntil = 0;
@@ -412,11 +503,21 @@ PAGE = """<!doctype html>
     mouth.style.animationDuration = each + 'ms';
   }
 
+  // 情绪表情是短暂的：显示几秒就自己回到常态，免得一直挂着"难过"的脸
+  const FLEETING = { surprised: 2600, sad: 4200, shy: 3400, sleepy: 5200, wink: 1800 };
+
   function paint(face, text) {
     if (face !== last) {
       document.body.className = face;
       last = face;
-      foot.textContent = '泡泡猫 · ' + (WORDS[face] || face);
+      foot.textContent = '泡泡猫 · ' + (MOODS[face] || WORDS[face] || face);
+      if (FLEETING[face]) {
+        const was = face;
+        clearTimeout(paint._timer);
+        paint._timer = setTimeout(() => {
+          if (last === was && Date.now() >= petUntil) paint('idle', '');
+        }, FLEETING[face]);
+      }
     }
     if (text) { cap.textContent = text; cap.classList.add('on'); }
     else { cap.classList.remove('on'); }
@@ -522,13 +623,19 @@ PAGE = """<!doctype html>
     recognizer = new SR();
     recognizer.lang = 'zh-CN';
     recognizer.continuous = true;
-    recognizer.interimResults = false;
+    // 边说边显示：不等整句识别完，人一开口字幕就动起来
+    recognizer.interimResults = true;
     recognizer.maxAlternatives = 1;
     recognizer.onresult = (event) => {
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        if (!event.results[i].isFinal) continue;
-        const said = String(event.results[i][0].transcript || '').trim();
-        if (!said) continue;
+        const piece = String(event.results[i][0].transcript || '').trim();
+        if (!piece) continue;
+        if (!event.results[i].isFinal) {
+          // 还没说完：先把听到的显示出来，别让人对着黑屏猜
+          paint('notice', '我在听：' + piece);
+          continue;
+        }
+        const said = piece;
         const rest = matchWake(said);
         if (rest !== null) {
           // 叫了名字：这一刻起进入对话，之后的话都会送进去

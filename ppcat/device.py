@@ -500,6 +500,24 @@ class DeviceStats:
     errors: int = 0
 
 
+def _nap(config: "DeviceConfig", seconds: float, face_state: Any) -> bool:
+    """睡一会儿，但有人说话就提前醒。
+
+    不这么做的话，`sleep(interval)` 期间进来的话要干等最多一整个 interval——
+    用户说完话屏幕迟迟不动，就是这个原因。
+    """
+    if seconds <= 0:
+        return False
+    deadline = config.clock() + seconds
+    while True:
+        if face_state is not None and face_state.pending():
+            return True
+        remaining = deadline - config.clock()
+        if remaining <= 0:
+            return False
+        config.sleep(min(0.2, remaining))
+
+
 def _chatty(config: "DeviceConfig") -> int:
     """屏幕上那个滑块的当前值。没接屏幕就用中等程度。"""
     if config.settings_path is None:
@@ -507,6 +525,27 @@ def _chatty(config: "DeviceConfig") -> int:
     from . import settings as settings_module
 
     return int(settings_module.load(Path(str(config.settings_path))).get("chatty", 1))
+
+
+MOOD_HINTS = (
+    ("surprised", ("！", "！？", "惊", "竟然", "居然", "哇", "天哪")),
+    ("shy", ("谢", "夸", "好看", "厉害", "喜欢")),
+    ("sad", ("抱歉", "难过", "可惜", "遗憾", "唉")),
+    ("happy", ("嘿", "哈", "开心", "好呀", "好嘞", "嗯！")),
+)
+
+
+def mood_of(text: str) -> str:
+    """从它要说的话里挑一张脸。
+
+    不额外调模型（那要多一次请求），就用话里的字面线索猜。
+    猜不到就走 idle——宁可脸普通，也不要乱挂表情。
+    """
+    body = str(text or "")
+    for mood, cues in MOOD_HINTS:
+        if any(cue in body for cue in cues):
+            return mood
+    return ""
 
 
 def recent_speech(agent: Any, limit: int = 3) -> list[str]:
@@ -641,7 +680,7 @@ def run_device(
                     # 别漏这一行：spoke 计数靠它。漏了之后屏幕上/日志里
                     # 永远显示"说过 0 句"，看着像没出声，其实 TTS 已经跑了。
                     stats.spoken.append(said[-1])
-                    express("talk", said[-1])
+                    express(mood_of(said[-1]) or "talk", said[-1])
                 else:
                     express("quiet")
                 say(f"[device]    这一轮 {config.clock() - started:.1f}s")
@@ -739,7 +778,8 @@ def run_device(
         if config.max_frames and stats.frames >= config.max_frames:
             say(f"[device] 看满 {stats.frames} 帧，退出")
             return stats
-        config.sleep(config.interval)
+        # 等人说话，而不是死睡一个 interval——说完话屏幕要立刻有反应
+        _nap(config, config.interval, face_state)
 
 
 SYSTEMD_TEMPLATE = """[Unit]

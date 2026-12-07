@@ -6132,6 +6132,43 @@ class TestRobotIsNotACodingAssistant(unittest.TestCase):
 
 
 
+class TestMoreFaces(unittest.TestCase):
+    """表情要丰富：六张脸不够表达。"""
+
+    def test_there_are_more_than_the_basic_six(self) -> None:
+        from ppcat.face import Face
+
+        self.assertGreaterEqual(len(Face.FACES), 10)
+        for mood in ("surprised", "sad", "shy", "sleepy", "wink"):
+            self.assertIn(mood, Face.FACES)
+
+    def test_every_face_has_a_style(self) -> None:
+        from ppcat.face import Face, PAGE
+
+        for mood in Face.FACES:
+            if mood in ("idle",):
+                continue
+            self.assertIn(f"body.{mood}", PAGE, f"{mood} 缺样式")
+
+    def test_a_mood_is_picked_from_what_it_says(self) -> None:
+        from ppcat.device import mood_of
+
+        self.assertEqual(mood_of("哇！这也太大了"), "surprised")
+        self.assertEqual(mood_of("谢谢你夸我"), "shy")
+        self.assertEqual(mood_of("唉，有点可惜"), "sad")
+        self.assertEqual(mood_of("嘿嘿，晚上好"), "happy")
+        self.assertEqual(mood_of("看一下窗外"), "", "没线索就别乱猜")
+
+    def test_emotional_faces_do_not_stay_forever(self) -> None:
+        """难过挂一整天就不叫表情丰富了，叫坏了。"""
+        from ppcat.face import PAGE
+
+        self.assertIn("FLEETING", PAGE)
+        for mood in ("surprised", "sad", "shy", "sleepy", "wink"):
+            self.assertIn(mood + ":", PAGE, f"{mood} 该有回落时间")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
