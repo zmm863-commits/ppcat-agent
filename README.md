@@ -136,6 +136,18 @@ ppcat device --unit > /tmp/ppcat-device.service    # 生成 systemd unit，开�
 画面变化时把图交给模型，模型决定说一句、转个头、还是什么都不做——
 三种结果都进日志，事后能回放"它当时看到的是什么"。
 
+**嗓子可以换成带语气的那种。** 系统自带的 `termux-tts-speak` 是一句一句平着念；
+MiMo-V2.5-TTS 是**指令式**的——先写"该怎么读"，再给要读的那句：
+
+```bash
+export MIMO_API_KEY=...
+ppcat device --tts mimo --tts-voice 冰糖 \
+  --tts-style '自然、亲切、口语化，语速偏慢，别像在朗读'
+```
+
+同一句话会缓存，不会重复花钱。**TTS 没配好时自动落回 `--speak`**——
+嗓子配不上不该让机器人失声，那句话也不能被吞掉。
+
 ### 10. 成本是可见的
 
 ```bash

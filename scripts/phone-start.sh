@@ -2,15 +2,17 @@
 # 泡泡猫 · 手机一键启动
 #
 # 为什么要有这个脚本：手工敲启动命令时最容易漏 `--provider`、`--base-url`、
-# `--model`、`--api-key-env` —— 漏了不会报错，只会悄悄退回演示模式，
-# 表现就是"我说话它不理"。这三个参数少一个都等于没接模型。
+# `--model`、`--api-key-env` —— 漏了不会报错，只会悄悄退回 demo（不会说话），
+# 或者带着一把不对的钥匙去请求（401，一个字也说不出来）。
 #
 # 用法：
 #   cd ~/ppcat-agent
 #   sh scripts/phone-start.sh
 #
-# 想换模型就带环境变量：
-#   PPCAT_MODEL=mimo-v2.6-pro sh scripts/phone-start.sh
+# 两个网关实测（2026-12-07）：
+#   token-plan-cn.xiaomimimo.com + XIAOMI_TOKEN_PLAN_CN_API_KEY → 聊天通、TTS 通
+#   api.xiaomimimo.com         + MIMO_API_KEY                   → 聊天 402（余额），TTS 通
+# 所以：聊天用前者；TTS 用后者（免费）。两把钥匙都有时，脚本自己分开用。
 
 set -e
 
@@ -19,51 +21,76 @@ cd "$HERE"
 
 if [ ! -f .ppcat-key ]; then
     echo "缺 ~/ppcat-agent/.ppcat-key"
-    echo "写一行：echo 'export MIMO_API_KEY=你的key' > .ppcat-key"
+    echo "写进去：export XIAOMI_TOKEN_PLAN_CN_API_KEY=你的key"
     exit 1
 fi
 
 # shellcheck disable=SC1091
 . ./.ppcat-key
 
+# —— 聊天用哪扇门 ——
+if [ -n "${PPCAT_KEY_ENV:-}" ]; then
+    KEYENV=$PPCAT_KEY_ENV
+elif [ -n "${XIAOMI_TOKEN_PLAN_CN_API_KEY:-}" ]; then
+    KEYENV=XIAOMI_TOKEN_PLAN_CN_API_KEY
+elif [ -n "${MIMO_API_KEY:-}" ]; then
+    KEYENV=MIMO_API_KEY
+else
+    KEYENV=XIAOMI_TOKEN_PLAN_CN_API_KEY
+fi
+
+if [ -n "${PPCAT_BASE_URL:-}" ]; then
+    BASE=$PPCAT_BASE_URL
+elif [ "$KEYENV" = "XIAOMI_TOKEN_PLAN_CN_API_KEY" ]; then
+    BASE=https://token-plan-cn.xiaomimimo.com/v1
+else
+    BASE=https://api.xiaomimimo.com/v1
+fi
+
 MODEL=${PPCAT_MODEL:-mimo-v2.6-flash}
-BASE=${PPCAT_BASE_URL:-https://token-plan-cn.xiaomimimo.com/v1}
-KEYENV=${PPCAT_KEY_ENV:-MIMO_API_KEY}
 PORT=${PPCAT_PORT:-8790}
 
-# 关键检查：key 真的进了环境变量吗？
-# `.ppcat-key` 里少写 export 时，echo 得出来但子进程读不到，症状是 HTTP 401。
 eval "KEY_VALUE=\${$KEYENV}"
 if [ -z "$KEY_VALUE" ]; then
     echo "环境变量 $KEYENV 是空的——接下去它会 401，一句话也说不出来。"
-    echo "先别启动。看看 .ppcat-key 里到底声明了什么："
-    echo
+    echo ".ppcat-key 里现在声明了："
     sed -n 's/^[[:space:]]*export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/  \1/p' .ppcat-key
-    echo
-    echo "上面没有 $KEYENV 的话，补一行："
-    echo "  echo 'export $KEYENV=你的key' >> .ppcat-key"
-    echo
-    echo "有别的钥匙并且知道对应的地址，也可以直接指定："
-    echo "  PPCAT_KEY_ENV=某变量 PPCAT_BASE_URL=某地址 PPCAT_MODEL=某模型 sh scripts/phone-start.sh"
+    echo "补一行：echo 'export $KEYENV=你的key' >> .ppcat-key"
     exit 1
 fi
 
-echo "模型 $MODEL @ $BASE"
+# —— 嗓子用哪扇门 ——
+# TTS 在直连网关上免费；没有直连钥匙就跟聊天共用一把，也不拦启动。
+if [ -n "${PPCAT_TTS_KEY_ENV:-}" ]; then
+    TTS_KEY=$PPCAT_TTS_KEY_ENV
+elif [ -n "${MIMO_API_KEY:-}" ]; then
+    TTS_KEY=MIMO_API_KEY
+else
+    TTS_KEY=$KEYENV
+fi
+if [ -n "${PPCAT_TTS_API_URL:-}" ]; then
+    TTS_BASE=$PPCAT_TTS_API_URL
+elif [ "$TTS_KEY" = "MIMO_API_KEY" ]; then
+    TTS_BASE=https://api.xiaomimimo.com/v1
+else
+    TTS_BASE=$BASE
+fi
+
+echo "脑子 $MODEL @ $BASE（$KEYENV）"
+echo "嗓子 mimo-v2.5-tts @ $TTS_BASE（$TTS_KEY）"
 echo "key  ${#KEY_VALUE} 个字符（只报长度，不打印内容）"
 
 pkill -f "ppcat.cli device" 2>/dev/null || true
 sleep 2
 
-# 嗓子跟脑子走同一扇门：模型用哪个网关，TTS 就用哪个网关。
-# --tts 没钥匙时会自己退回 --speak，所以这里开着它是安全的。
 nohup python3 -m ppcat.cli device \
     --provider openai \
     --base-url "$BASE" \
     --model "$MODEL" \
     --api-key-env "$KEYENV" \
     --tts "${PPCAT_TTS:-mimo}" \
-    --tts-api-url "${PPCAT_TTS_API_URL:-$BASE}" \
-    --tts-key-env "${PPCAT_TTS_KEY_ENV:-$KEYENV}" \
+    --tts-api-url "$TTS_BASE" \
+    --tts-key-env "$TTS_KEY" \
     --tts-voice "${PPCAT_TTS_VOICE:-冰糖}" \
     --face-port "$PORT" \
     --interval "${PPCAT_INTERVAL:-8}" \
@@ -71,7 +98,7 @@ nohup python3 -m ppcat.cli device \
     > device.log 2>&1 &
 
 echo "启动中…"
-sleep 6
+sleep 8
 
 if curl -s --max-time 4 "http://127.0.0.1:$PORT/state" | grep -q '"seen"'; then
     echo "起来了。"

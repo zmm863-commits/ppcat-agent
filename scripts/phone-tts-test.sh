@@ -22,9 +22,9 @@ sys.path.insert(0, ".")
 from ppcat import tts
 
 candidates = [
-    ("agnes 网关", "https://api.agnes-ai.cn/v1", "AGNES_API_KEY"),
-    ("小米直连",   "https://api.xiaomimimo.com/v1", "MIMO_API_KEY"),
-    ("小米 tp",    "https://token-plan-cn.xiaomimimo.com/v1", "MIMO_API_KEY"),
+    ("小米直连", "https://api.xiaomimimo.com/v1", "MIMO_API_KEY"),
+    ("小米 tp",  "https://token-plan-cn.xiaomimimo.com/v1", "XIAOMI_TOKEN_PLAN_CN_API_KEY"),
+    ("小米 tp1", "https://token-plan-cn.xiaomimimo.com/v1", "MIMO_API_KEY"),
 ]
 
 text = "你好，我是泡泡猫。这是我的新嗓子。"

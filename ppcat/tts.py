@@ -74,6 +74,12 @@ class NullTTS:
 
     name: str = "none"
 
+    def available(self) -> bool:
+        return False
+
+    def why_not(self) -> str:
+        return "没启用 TTS"
+
     def speak(self, text: str) -> str:
         return ""
 
