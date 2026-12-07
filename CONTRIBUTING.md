@@ -81,7 +81,7 @@ docs: 补充 Web 界面的进入方式
 4. 提交、推送
 5. 在 GitHub 上点 "Compare & pull request"
 
-CI 会自动跑：331 个测试 × 三个 Python 版本、协议一致性、schema 校验。
+CI 会自动跑：334 个测试 × 三个 Python 版本、协议一致性、schema 校验。
 红了会显示具体哪一条，照着改就行。
 
 **提交 PR 即表示你同意以 MIT 授权你的贡献**，不需要单独签协议。

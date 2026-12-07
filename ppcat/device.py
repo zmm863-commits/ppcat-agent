@@ -620,7 +620,19 @@ def run_device(
     log: Callable[[str], None] | None = None,
 ) -> DeviceStats:
     """The device loop. Returns when `turns` is reached or `stop()` is true."""
-    say = log or (lambda line: None)
+    say_raw = log or (lambda line: None)
+
+    def say(line: str) -> None:
+        """打一行日志，同时塞进屏幕的日志缓冲。
+
+        后者是为调试：手机上跑出问题时，`curl /log` 就能看到它刚才
+        在干什么，不用 adb 连、不用截图。
+        """
+        say_raw(line)
+        face_now = config.face_state
+        if face_now is not None and hasattr(face_now, "push_log"):
+            face_now.push_log(line)
+
     camera = Camera(config)
     ear = Ear(config)
     stats = DeviceStats()

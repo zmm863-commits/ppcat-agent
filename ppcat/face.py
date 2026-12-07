@@ -49,6 +49,9 @@ class Face:
     def __init__(self, settings_path: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._typed: list[str] = []
+        # 最近的日志行。调试时不用再 adb 连手机、也不用截图，
+        # 浏览器打开 /log 就能看它刚才在干什么。
+        self._log: list[str] = []
         # 屏幕上的齿轮改的就是这个文件
         self._settings_path = settings_path
         self._state: dict[str, Any] = {
@@ -112,6 +115,19 @@ class Face:
             return
         with self._lock:
             self._typed.append(body)
+
+    def push_log(self, line: str) -> None:
+        body = str(line).strip()
+        if not body:
+            return
+        with self._lock:
+            self._log.append(body[:400])
+            if len(self._log) > 200:
+                del self._log[: len(self._log) - 200]
+
+    def log_tail(self, count: int = 60) -> str:
+        with self._lock:
+            return "\n".join(self._log[-count:])
 
     def pending(self) -> bool:
         """有没有人正在跟我说话。只看不取——用来决定要不要提前醒。"""
@@ -798,6 +814,15 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.dumps(self.face.snapshot(), ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.split("?")[0] == "/log":
+            body = self.face.log_tail(80).encode("utf-8", "replace")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

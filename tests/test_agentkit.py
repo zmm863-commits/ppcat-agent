@@ -6169,6 +6169,46 @@ class TestMoreFaces(unittest.TestCase):
 
 
 
+class TestRemoteLog(unittest.TestCase):
+    """手机上出了问题，要能用 curl 看到它在干什么。"""
+
+    def test_the_face_keeps_a_log_tail(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        for i in range(5):
+            face.push_log(f"第 {i} 行")
+        tail = face.log_tail(3)
+        self.assertIn("第 4 行", tail)
+        self.assertNotIn("第 1 行", tail)
+
+    def test_the_log_does_not_grow_forever(self) -> None:
+        from ppcat.face import Face
+
+        face = Face()
+        for i in range(500):
+            face.push_log(f"行 {i}")
+        self.assertLessEqual(len(face.log_tail(1000).splitlines()), 200)
+
+    def test_the_log_route_serves_plain_text(self) -> None:
+        import threading
+        import urllib.request
+
+        from ppcat.face import Face, serve
+
+        face = Face()
+        face.push_log("[device] 测试一行")
+        server = serve(face, port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/log", timeout=10) as response:
+            self.assertIn("测试一行", response.read().decode("utf-8"))
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
