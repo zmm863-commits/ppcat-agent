@@ -882,6 +882,24 @@ def cmd_device(args: argparse.Namespace) -> int:
         f"[device] 日志 {log_path}",
         file=sys.stderr,
     )
+
+    # 启动第一行就报"用的是哪个脑子"。
+    # 不发这句，最难受的一种故障会藏在眼皮底下：语音听懂了、文字也进来了，
+    # 可它一直不开口——因为启动时没带 --provider，默认的 demo 只会列目录读文件，
+    # 它根本没有 speak 这个动作。表现和"听不懂"一模一样，没人看得出区别。
+    brain = (
+        args.provider
+        if args.provider in ("demo", "mock")
+        else f"{args.provider}/{args.model or 'default'}"
+    )
+    print(f"[device] 模型 {brain}", file=sys.stderr)
+    if args.provider == "demo":
+        print(
+            "[device] 注意：这是 demo 模式，它不会有 speak，永远不出声。\n"
+            "[device]       接真模型要带 --provider openai --model <名字> "
+            "--base-url <地址> --api-key-env <变量名>。",
+            file=sys.stderr,
+        )
     try:
         stats = dev.run_device(
             agent,
