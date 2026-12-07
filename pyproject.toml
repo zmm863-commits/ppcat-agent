@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ppcat-agent"
-version = "0.4.1"
+version = "0.5.0"
 description = "ppcat agent — a minimal, dependency-free agent kernel: log-first, skills on demand, verified completion."
 readme = "README.md"
 requires-python = ">=3.9"
