@@ -54,6 +54,12 @@ probe() {  # probe <名字> <值> <地址>
         *) verdict="见 /tmp/ppcat-probe.json" ;;
     esac
     echo "  $1 → $3  HTTP $code  $verdict"
+    if [ "$code" = "200" ] && [ -f /tmp/ppcat-probe.json ]; then
+        # 这把钥匙是通的，顺便把能用的模型报出来——省得再猜模型名。
+        models=$(grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' /tmp/ppcat-probe.json 2>/dev/null \
+            | head -8 | sed 's/.*"\([^"]*\)"$/\1/' | tr '\n' ' ')
+        [ -n "$models" ] && echo "      可用模型：$models"
+    fi
 }
 
 MIMO_BASE=${PPCAT_BASE_URL:-https://token-plan-cn.xiaomimimo.com/v1}
