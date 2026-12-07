@@ -637,6 +637,9 @@ def run_device(
             else:
                 said = recent_speech(agent)
                 if said:
+                    # 别漏这一行：spoke 计数靠它。漏了之后屏幕上/日志里
+                    # 永远显示"说过 0 句"，看着像没出声，其实 TTS 已经跑了。
+                    stats.spoken.append(said[-1])
                     express("talk", said[-1])
                 else:
                     express("quiet")

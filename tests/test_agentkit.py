@@ -5767,6 +5767,41 @@ class TestTalkingToIt(unittest.TestCase):
         self.assertIn("你在看什么", seen[0], "打字要说进对话里，不是拍照")
         self.assertIn("speak", seen[0], "必须点名要求它用 speak——文字没人听得见")
 
+    def test_speaking_in_a_conversation_is_counted(self) -> None:
+        """说过的话要计数。
+
+        踩过的坑：对话分支漏了 `stats.spoken.append()`，于是屏幕上
+        永远显示"说过 0 句"——看着像没出声，其实 TTS 已经跑过了。
+        """
+        from ppcat.device import DeviceConfig, run_device
+        from ppcat.face import Face
+
+        root = _tmpdir()
+        face = Face()
+        face.typed("在吗")
+
+        class TalkingAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "d.jsonl", "sys", "demo")
+
+            def run(self, message=None) -> None:
+                self.log.append(
+                    "tool.result",
+                    {"call_id": "c1", "name": "speak", "content": "说：在呢（本轮完成）",
+                     "is_error": False},
+                    durable=True,
+                )
+
+        config = DeviceConfig(
+            workspace=root, frames_dir=root / "f", interval=0.0, cooldown=0.0,
+            turns=1, sleep=lambda _: None, face_state=face,
+        )
+        stats = run_device(TalkingAgent(), config)
+        self.assertEqual(len(stats.spoken), 1, "说过的话要记下来")
+        self.assertGreaterEqual(face.snapshot()["spoke"], 1)
+
     def test_the_page_has_a_mic_button_and_a_text_box(self) -> None:
         from ppcat.face import PAGE
 
