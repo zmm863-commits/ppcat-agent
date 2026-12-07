@@ -35,9 +35,16 @@ PORT=${PPCAT_PORT:-8790}
 # `.ppcat-key` 里少写 export 时，echo 得出来但子进程读不到，症状是 HTTP 401。
 eval "KEY_VALUE=\${$KEYENV}"
 if [ -z "$KEY_VALUE" ]; then
-    echo "环境变量 $KEYENV 是空的。"
-    echo "多半是 .ppcat-key 里少了 export，正确写法："
-    echo "  export $KEYENV=你的key"
+    echo "环境变量 $KEYENV 是空的——接下去它会 401，一句话也说不出来。"
+    echo "先别启动。看看 .ppcat-key 里到底声明了什么："
+    echo
+    sed -n 's/^[[:space:]]*export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/  \1/p' .ppcat-key
+    echo
+    echo "上面没有 $KEYENV 的话，补一行："
+    echo "  echo 'export $KEYENV=你的key' >> .ppcat-key"
+    echo
+    echo "有别的钥匙并且知道对应的地址，也可以直接指定："
+    echo "  PPCAT_KEY_ENV=某变量 PPCAT_BASE_URL=某地址 PPCAT_MODEL=某模型 sh scripts/phone-start.sh"
     exit 1
 fi
 
