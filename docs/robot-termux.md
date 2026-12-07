@@ -311,17 +311,43 @@ ppcat device
 识别失败、命令不存在、网络不通——一律返回空字符串，退回"只算响度"的
 老行为，不会让设备停下来。
 
-### 为什么当前这个 key 不行
+### 为什么"它不理我"：钥匙名字对不上
 
-试过了，现在这个 key 的服务里没有语音转文字：
+手机上折腾了几天的故障，最后定在这里：`.ppcat-key` 里写的是
 
 ```
-POST /v1/audio/transcriptions  →  model_not_found: whisper-1
-GET  /v1/models                →  12 个模型，没有 audio/asr 类
+export AGNES_API_KEY=sk-...
 ```
 
-要接云端 ASR 得另外注册（阿里云、讯飞、OpenAI 都行），改的地方很小：
-拿到文字之后 POST 到 `/say` 就行，和后端无关。
+而启动命令要的是 `--api-key-env MIMO_API_KEY`。变量是空的 → 请求头里没有 key →
+接口回 `401 invalid_key`。**它听懂了（`text` 有值），但一个字也说不出来（`spoke` 恒为 0）。**
+
+这种故障和"麦克风没听见"在现象上完全一样，所以 `phone-check.sh` 现在会先把
+`.ppcat-key` 里**实际声明了哪些变量**列出来，再逐把钥匙去试网关。
+
+2026-12-07 用真实 key 把两个网关都试过：
+
+| 网关 | 钥匙 | 聊天 | TTS |
+|---|---|---|---|
+| `token-plan-cn.xiaomimimo.com/v1` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` | **通** | **通** |
+| `api.xiaomimimo.com/v1` | `MIMO_API_KEY` | 402 余额不足 | **通** |
+
+所以手机上只要一行：
+
+```
+echo 'export XIAOMI_TOKEN_PLAN_CN_API_KEY=你的key' >> ~/ppcat-agent/.ppcat-key
+```
+
+两把钥匙都有时，`phone-start.sh` 会自己分开用：脑子走 token-plan，嗓子走直连
+（直连那扇门的 TTS 通，聊天才要钱）。
+
+### 语音识别：MiMo 也有，但形状不一样
+
+`mimo-v2.5-asr` 在两个网关的模型列表里都有，但它不是 OpenAI 的
+`/audio/transcriptions` 形状（是把音频当 `input_audio` 塞进消息里），
+所以现在的 `--asr openai` 直接指过去不能用，得单独写一条适配。
+在那之前，`--asr command` 或别的识别服务照旧可用。
+
 
 ### 后端怎么处理你说的话
 
