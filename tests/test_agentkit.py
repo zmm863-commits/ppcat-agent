@@ -6120,7 +6120,7 @@ class TestRobotIsNotACodingAssistant(unittest.TestCase):
         block = source.split("机器人不是编程助手", 1)
         self.assertEqual(len(block), 2, "这段默认禁用不见了")
         head = block[1][:600]
-        for name in ("bash", "write", "edit", "glob", "grep", "list"):
+        for name in ("bash", "write", "edit", "glob", "grep", "list", "read"):
             self.assertIn(f'"{name}"', head, f"{name} 该在默认禁用列表里")
 
     def test_the_prompt_says_this_is_a_robot_not_an_assistant(self) -> None:
