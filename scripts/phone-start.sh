@@ -54,11 +54,17 @@ echo "key  ${#KEY_VALUE} 个字符（只报长度，不打印内容）"
 pkill -f "ppcat.cli device" 2>/dev/null || true
 sleep 2
 
+# 嗓子跟脑子走同一扇门：模型用哪个网关，TTS 就用哪个网关。
+# --tts 没钥匙时会自己退回 --speak，所以这里开着它是安全的。
 nohup python3 -m ppcat.cli device \
     --provider openai \
     --base-url "$BASE" \
     --model "$MODEL" \
     --api-key-env "$KEYENV" \
+    --tts "${PPCAT_TTS:-mimo}" \
+    --tts-api-url "${PPCAT_TTS_API_URL:-$BASE}" \
+    --tts-key-env "${PPCAT_TTS_KEY_ENV:-$KEYENV}" \
+    --tts-voice "${PPCAT_TTS_VOICE:-冰糖}" \
     --face-port "$PORT" \
     --interval "${PPCAT_INTERVAL:-8}" \
     --cooldown "${PPCAT_COOLDOWN:-20}" \
