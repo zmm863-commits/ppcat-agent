@@ -847,6 +847,12 @@ def cmd_device(args: argparse.Namespace) -> int:
 
     # The action layer is a plugin like any other; loading it here keeps the
     # device command from growing a private copy of "speak / look / wait".
+    # 机器人不是编程助手：读项目、跑命令这些能力只会把它带偏
+    # （实测它把"在吗"当成任务，去读 README 了，一句话都没说）。
+    for name in ("bash", "write", "edit", "glob", "grep", "list"):
+        if name not in (getattr(args, "deny_tool", None) or []):
+            args.deny_tool = list(getattr(args, "deny_tool", None) or []) + [name]
+
     robot = Path(__file__).resolve().parent.parent / "examples" / "plugins" / "robot" / "plugin.py"
     specs = list(getattr(args, "plugin", []) or [])
     if robot.is_file():

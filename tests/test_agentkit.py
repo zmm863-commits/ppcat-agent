@@ -6110,6 +6110,28 @@ class TestWakeWord(unittest.TestCase):
 
 
 
+class TestRobotIsNotACodingAssistant(unittest.TestCase):
+    """机器人不该带着开发工具：它会把"在吗"当成任务，去读 README。"""
+
+    def test_development_tools_are_denied_by_default(self) -> None:
+        from ppcat import cli
+
+        source = Path(cli.__file__).read_text(encoding="utf-8")
+        block = source.split("机器人不是编程助手", 1)
+        self.assertEqual(len(block), 2, "这段默认禁用不见了")
+        head = block[1][:600]
+        for name in ("bash", "write", "edit", "glob", "grep", "list"):
+            self.assertIn(f'"{name}"', head, f"{name} 该在默认禁用列表里")
+
+    def test_the_prompt_says_this_is_a_robot_not_an_assistant(self) -> None:
+        from ppcat.device import trigger_message, Frame
+
+        text = trigger_message(Frame(Path("/x.jpg"), 1, "a"), heard="在吗")
+        self.assertIn("speak", text)
+        self.assertIn("不要读文件", text)
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

@@ -563,7 +563,7 @@ def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: flo
         lines.insert(
             1,
             f"有人对你说：「{heard}」。用 speak 说一句话回应他"
-            f"（这是唯一能出声的方式），必要时再看画面。",
+            f"——这是唯一能出声的方式，不要读文件或执行命令。",
         )
     if int(chatty) >= 1:
         lines.insert(2, "- 你是个爱说话的人，一句话讲得不冷淡、带点自己的看法")
@@ -624,8 +624,9 @@ def run_device(
                     {
                         "text": (
                             f"有人对你说：「{typed}」\n"
-                            "用 speak 说一句话回应他（这是唯一能出声的方式），"
-                            "说完就结束这一轮，不要再调用别的工具。"
+                            "用 speak 说一句话回应他——这是唯一能出声的方式。\n"
+                            "不要读文件、不要搜索项目、不要执行命令：你现在是桌面上"
+                            "的机器人，不是编程助手。说完就结束这一轮。"
                         )
                     },
                     durable=True,
