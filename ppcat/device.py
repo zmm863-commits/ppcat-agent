@@ -224,6 +224,9 @@ class DeviceConfig:
     settings_path: Any = None
     # 语音转文字。None = 没有识别服务，退回"只算响度"的老行为
     asr: Any = None
+    # 语音合成（ppcat.tts）。None = 用 `speak_cmd` 那条 shell 路。
+    # 有它的时候优先走它：同样是"出声"，这条嗓子带语气。
+    tts: Any = None
     # Below this, a room is "quiet". RMS of ordinary speech at arm's length
     # lands around 0.05-0.15; a fan or air conditioner sits under 0.01.
     loudness: float = 0.05
@@ -447,9 +450,21 @@ class Voice:
             return "没有内容可说"
         self.spoken.append(body)
         notify(self.config, "它说", body)
+
+        # 优先用 TTS（语气更像人）；它没配好才落回 shell 命令。
+        # 顺序不能反：反了之后，配了 TTS 也还是系统那个念稿子的声音。
+        synthesizer = getattr(self.config, "tts", None)
+        tts_note = ""
+        if synthesizer is not None and getattr(synthesizer, "available", lambda: False)():
+            result = str(synthesizer.speak(body))
+            if not result.startswith("没出声"):
+                return result
+            # TTS 没成功别让这句消失：落回系统喇叭，同时把原因带出去
+            tts_note = f"（TTS {result}）"
+
         command = self.config.speak_cmd
         if not command:
-            return f"(模拟) 说：{body}"
+            return f"(模拟) 说：{body}{tts_note}"
 
         # 每次开口前读一遍设置：屏幕上的齿轮改完立刻生效，不用重启。
         settings = None
@@ -466,8 +481,8 @@ class Voice:
             # 新式：正文从 stdin 进，中文和标点都不打架
             code, output = _run(command, stdin_text=body + "\n")
         if code != 0:
-            return f"说了，但扬声器命令失败（{code}）：{output.strip()[:120]}"
-        return f"说：{body}"
+            return f"说了，但扬声器命令失败（{code}）：{output.strip()[:120]}{tts_note}"
+        return f"说：{body}{tts_note}"
 
 
 class Neck:

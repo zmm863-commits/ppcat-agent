@@ -216,6 +216,23 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--threshold", type=float, default=0.08, help="画面变化多少算有动静（默认 0.08）")
     device.add_argument("--camera", default="", metavar="CMD", help="拍照命令，用 {out} 占位")
     device.add_argument("--speak", default="", metavar="CMD", help="说话命令，用 {text} 占位")
+    device.add_argument(
+        "--tts", default="", choices=["", "mimo"],
+        help="改用 MiMo-V2.5-TTS 出声（带语气，比系统喇叭像人）。"
+             "需要 MIMO_API_KEY；不填就还是走 --speak",
+    )
+    device.add_argument("--tts-model", default="mimo-v2.5-tts", help="TTS 模型名")
+    device.add_argument("--tts-voice", default="冰糖", help="音色名")
+    device.add_argument("--tts-style", default="", help="怎么读这句话（自然语言指令，留空用默认）")
+    device.add_argument(
+        "--tts-api-url", default="https://api.xiaomimimo.com/v1", help="TTS 服务地址"
+    )
+    device.add_argument("--tts-key-env", default="MIMO_API_KEY", help="TTS 用的 key 环境变量名")
+    device.add_argument("--tts-timeout", type=float, default=60.0, help="合成超时秒数")
+    device.add_argument(
+        "--player", default="", metavar="CMD",
+        help="播放器命令，用 {file} 占位（默认自动探测 termux-media-player/mpv/ffplay）",
+    )
     device.add_argument("--servo", default="", metavar="CMD", help="转头命令，用 {angle} 占位")
     device.add_argument("--mic", default="", metavar="CMD", help="录音命令，用 {out} 占位")
     device.add_argument("--loudness", type=float, default=0.05, help="多响算有动静（0-1，默认 0.05）")
@@ -784,6 +801,25 @@ def cmd_device(args: argparse.Namespace) -> int:
     if not isinstance(recognizer, asr_module.NullASR):
         print(f"[device] 语音识别 {recognizer.name}（{args.asr}）", file=sys.stderr)
 
+    # 嗓子：MiMo TTS 有语气，系统那个念稿子。配不上就落回 --speak，不拦启动。
+    from . import tts as tts_module
+
+    speaker = tts_module.from_args(args)
+    if not isinstance(speaker, tts_module.NullTTS):
+        if speaker.available():
+            player = speaker.player or tts_module.detect_player()
+            print(
+                f"[device] 嗓子 {speaker.name}（{speaker.model} · 音色 {speaker.voice} · "
+                f"播放 {player.split()[0]}）",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[device] 嗓子 {speaker.name} 配了但用不了：{speaker.why_not()}；"
+                "这次改用 --speak",
+                file=sys.stderr,
+            )
+
     config = dev.DeviceConfig(
         workspace=workspace,
         frames_dir=data_dir(workspace) / "frames",
@@ -796,6 +832,7 @@ def cmd_device(args: argparse.Namespace) -> int:
         mic_cmd=args.mic,
         notify_cmd=os.environ.get("PPCAT_NOTIFY_CMD", ""),
         asr=recognizer,
+        tts=speaker if speaker.available() else None,
         loudness=args.loudness,
         turns=args.turns,
     )
