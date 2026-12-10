@@ -26,6 +26,7 @@ from typing import Any, Iterable
 from .events import (
     ASSISTANT_MESSAGE,
     COMPACTION,
+    EFFECT,
     LOOP_END,
     SESSION_START,
     TOOL_RESULT,
@@ -290,6 +291,24 @@ class SessionLog:
             elif event.kind == TOOL_RESULT:
                 answered.add(str(event.data.get("call_id") or ""))
         return [call for call in recorded if str(call.get("id") or "") not in answered]
+
+    def effect_states(self) -> dict[str, dict[str, Any]]:
+        """Ledger of external effects, keyed by tool call id.
+
+        `{"phase": "begin"}` means the call may have reached the outside world;
+        `{"phase": "done", "result": {...}}` means it did and we know what came
+        back. A call with no entry never started. That third state is why this
+        is a ledger and not a retry counter.
+        """
+        states: dict[str, dict[str, Any]] = {}
+        for event in self._events:
+            if event.kind != EFFECT:
+                continue
+            call_id = str(event.data.get("call_id") or "")
+            if not call_id:
+                continue
+            states[call_id] = dict(event.data)
+        return states
 
     def user_messages(self) -> list[str]:
         return [

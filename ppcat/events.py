@@ -22,6 +22,12 @@ SESSION_START = "session.start"
 USER_MESSAGE = "user.message"
 ASSISTANT_MESSAGE = "assistant.message"
 TOOL_RESULT = "tool.result"
+# Two-phase record for a tool call whose effect leaves the process (a shell
+# command that posted a form, sent a message, moved money). `begin` is written
+# before the tool runs, `done` after it returns, carrying the result. A crash
+# between them leaves a window the log can SEE, which is the difference between
+# "we might have double-charged and we know it" and "we might have".
+EFFECT = "effect"
 COMPACTION = "compaction"
 RETRY = "retry"
 CHECK = "check.result"
@@ -33,6 +39,7 @@ ALL_KINDS = (
     USER_MESSAGE,
     ASSISTANT_MESSAGE,
     TOOL_RESULT,
+    EFFECT,
     COMPACTION,
     RETRY,
     CHECK,

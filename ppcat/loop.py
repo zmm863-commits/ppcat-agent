@@ -23,12 +23,14 @@ from .events import (
     ASSISTANT_MESSAGE,
     CHECK,
     COMPACTION,
+    EFFECT,
     ERROR,
     LOOP_END,
     TOOL_RESULT,
     USER_MESSAGE,
 )
 from .log import SessionLog
+from .report import DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT
 from .provider import (
     Chunk,
     Done,
@@ -38,7 +40,7 @@ from .provider import (
     ToolCallComplete,
 )
 from .skills import SkillRegistry, build_system_prompt
-from .tools import CancelToken, Tool, ToolRegistry, ToolResult
+from .tools import EFFECT_EXTERNAL, CancelToken, Tool, ToolRegistry, ToolResult
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -136,6 +138,10 @@ class LoopResult:
     completion_tokens: int = 0
     session_id: str = ""
     tool_calls: int = 0
+    # Estimated spend for this turn, from the per-step usage in the log and the
+    # prices in force. An estimate, not an invoice -- but it is monotonic and it
+    # is the number a --max-cost cap is compared against.
+    cost_usd: float = 0.0
 
     @property
     def total_tokens(self) -> int:
@@ -252,6 +258,10 @@ class Agent:
         summarizer: Summarizer | None = None,
         auto_summarize: bool = True,
         check: CheckSpec | None = None,
+        rerun_unknown: bool = False,
+        max_cost: float | None = None,
+        price_in: float | None = None,
+        price_out: float | None = None,
     ):
         self.provider = provider
         self.tools = tools
@@ -274,6 +284,16 @@ class Agent:
         )
         self.compactor = compactor or Compactor(summarizer=self.summarizer)
         self._budget_checked = False
+        # An unclosed effect window is UNKNOWN state. Re-running it is a decision
+        # somebody has to make out loud, so the default is "don't, and say so".
+        self.rerun_unknown = rerun_unknown
+        # Cost is a stop reason like any other. Because prices are per million
+        # tokens and a task is a handful of turns, this is the cheapest guard in
+        # the harness -- and the only one that bounds a runaway loop in money.
+        self.max_cost = max_cost
+        self.price_in = DEFAULT_PRICE_IN if price_in is None else float(price_in)
+        self.price_out = DEFAULT_PRICE_OUT if price_out is None else float(price_out)
+        self.cost_usd = 0.0
         ensure_tool_loader(self.tools)
 
     # -- main entry ---------------------------------------------------------
@@ -328,6 +348,18 @@ class Agent:
             self._execute(pending, record=True)
 
         for step in range(1, self.max_steps + 1):
+            # Checked before the next model call, never mid-batch: a tool batch
+            # already in flight is finished, so the workspace is never left with
+            # half a step's effects on the floor.
+            if self.max_cost is not None and self.cost_usd >= self.max_cost:
+                self.on_event(
+                    "cost_exceeded",
+                    {"spent": round(self.cost_usd, 6), "cap": self.max_cost},
+                )
+                return self._end(
+                    last_text, "cost", step - 1, prompt_tokens, completion_tokens,
+                    tool_call_count,
+                )
             if self.cancel.is_set():
                 return self._end(
                     last_text, "cancelled", step - 1, prompt_tokens, completion_tokens,
@@ -358,13 +390,17 @@ class Agent:
                     self.on_event("truncated", {"attempt": self._truncations})
                     continue
                 raise
-            prompt_tokens += (
-                done.usage.prompt_tokens
-                or estimate_tokens(messages, self.tools.schema())
+            # One pair of numbers, used for BOTH the token total and the cost.
+            # Computing cost from `done.usage` while the total falls back to an
+            # estimate is how a session ends up claiming 2,753 tokens and $0.0000.
+            step_prompt = done.usage.prompt_tokens or estimate_tokens(
+                messages, self.tools.schema()
             )
-            completion_tokens += done.usage.completion_tokens or estimate_tokens(
+            step_completion = done.usage.completion_tokens or estimate_tokens(
                 [{"role": "assistant", "content": text}]
             )
+            prompt_tokens += step_prompt
+            completion_tokens += step_completion
             if text:
                 last_text = text
 
@@ -388,6 +424,10 @@ class Agent:
                 },
                 durable=bool(records),
             )
+
+            self.cost_usd += (
+                step_prompt * self.price_in + step_completion * self.price_out
+            ) / 1_000_000
 
             if not records:
                 # The model stopped talking. That is not the same as "done".
@@ -647,12 +687,125 @@ class Agent:
         return "".join(text_parts), calls, done
 
     def _execute(self, calls: Sequence[dict[str, Any]], record: bool) -> list[ToolResult]:
-        results = self.tools.run(list(calls), cancel=self.cancel)
-        if record:
-            for result in results:
-                # Durable: a landed result must never be re-run after a crash.
-                self.log.append(TOOL_RESULT, result.as_event_data(), durable=True)
-        return results
+        """Run calls, with the effect ledger deciding what a replay may touch.
+
+        Three cases, and only three:
+
+          * no ledger entry   -> the call never started; open a window and run it
+          * `begin` only      -> the process died in the window; the effect may
+                                 or may not have happened, so do NOT re-run it
+                                 (that is the double-charge case) and tell the
+                                 model exactly that
+          * `done`            -> it happened and we know the answer; serve the
+                                 recorded result without touching the world
+
+        Reads and idempotent writes skip all of this: re-running `ls` or writing
+        the same bytes twice is not an event worth a ledger.
+        """
+        calls = list(calls)
+        if not record:
+            return self.tools.run(calls, cancel=self.cancel)
+
+        ledger = self.log.effect_states()
+        results: list[ToolResult | None] = [None] * len(calls)
+        todo: list[dict[str, Any]] = []
+        todo_at: list[int] = []
+        windows: list[int] = []
+
+        for i, call in enumerate(calls):
+            call_id = str(call.get("id") or f"call_{i}")
+            name = str(call.get("name") or "?")
+            if self.tools.effect_of(name) != EFFECT_EXTERNAL:
+                todo.append(call)
+                todo_at.append(i)
+                continue
+            state = ledger.get(call_id) or {}
+            phase = str(state.get("phase") or "")
+            if phase == "done" and state.get("result"):
+                results[i] = ToolResult(
+                    call_id=call_id,
+                    name=name,
+                    content=str((state.get("result") or {}).get("content") or ""),
+                    is_error=bool((state.get("result") or {}).get("is_error")),
+                    truncated=bool((state.get("result") or {}).get("truncated")),
+                    duration_ms=int((state.get("result") or {}).get("duration_ms") or 0),
+                    replayed=True,
+                )
+                self.on_event("effect_replay", {"name": name})
+                continue
+            if phase == "begin" and not self.rerun_unknown:
+                results[i] = ToolResult(
+                    call_id=call_id,
+                    name=name,
+                    is_error=True,
+                    effect_unknown=True,
+                    # No "ERROR:" prefix -- the result already carries is_error,
+                    # and doubling it reads like a stack trace.
+                    content=(
+                        f"{name} was started by a previous process that died before the "
+                        "result landed. Its effect outside the workspace is UNKNOWN, so it "
+                        "was not re-run -- repeating an effect that already happened is worse "
+                        "than leaving one undone. Check the external state (or ask the user) "
+                        "and issue a new call only if it is still needed."
+                    ),
+                )
+                self.on_event("effect_unknown", {"name": name})
+                continue
+            # Either no entry at all, or an explicit --rerun-unknown decision.
+            windows.append(i)
+            todo.append(call)
+            todo_at.append(i)
+
+        attempts = {i: int((ledger.get(str(calls[i].get("id") or "")) or {}).get("attempt") or 0) + 1
+                    for i in windows}
+        for i in windows:
+            call = calls[i]
+            # Durable BEFORE the tool runs. This is the window; it is also the
+            # only way a later process can tell "never started" from "started
+            # and vanished".
+            self.log.append(
+                EFFECT,
+                {
+                    "call_id": str(call.get("id") or f"call_{i}"),
+                    "name": str(call.get("name") or "?"),
+                    "phase": "begin",
+                    "attempt": attempts.get(i, 1),
+                },
+                durable=True,
+            )
+
+        fresh = self.tools.run(todo, cancel=self.cancel) if todo else []
+        for at, result in zip(todo_at, fresh):
+            results[at] = result
+
+        for i, result in enumerate(results):
+            if result is None:
+                continue
+            call = calls[i]
+            if (
+                self.tools.effect_of(str(call.get("name") or "")) == EFFECT_EXTERNAL
+                and not result.replayed
+                # An unknown window stays unknown: writing `done` here would
+                # retire the only record that the outside world is still a
+                # question -- and a later --rerun-unknown could never fix it.
+                and not result.effect_unknown
+            ):
+                # Close the window with the answer in it: a resume can then serve
+                # the result without executing anything.
+                self.log.append(
+                    EFFECT,
+                    {
+                        "call_id": result.call_id,
+                        "name": result.name,
+                        "phase": "done",
+                        "attempt": attempts.get(i, 1),
+                        "result": result.as_event_data(),
+                    },
+                    durable=True,
+                )
+            # Durable: a landed result must never be re-run after a crash.
+            self.log.append(TOOL_RESULT, result.as_event_data(), durable=True)
+        return [r for r in results if r is not None]
 
     def _end(
         self,
@@ -670,6 +823,7 @@ class Agent:
                 "steps": steps,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
+                "cost_usd": round(self.cost_usd, 6),
             },
             durable=True,
         )
@@ -681,6 +835,7 @@ class Agent:
             completion_tokens=completion_tokens,
             session_id=str(self.log.path),
             tool_calls=tool_calls,
+            cost_usd=round(self.cost_usd, 6),
         )
         self.on_event("loop_end", {"reason": reason, "steps": steps})
         return result

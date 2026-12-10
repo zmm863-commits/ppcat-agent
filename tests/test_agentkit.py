@@ -20,6 +20,7 @@ from ppcat.budget import SUMMARY_PREFIX, Compactor, estimate_tokens
 from ppcat.events import (
     ASSISTANT_MESSAGE,
     COMPACTION,
+    EFFECT,
     ERROR,
     LOOP_END,
     TOOL_RESULT,
@@ -27,6 +28,7 @@ from ppcat.events import (
 )
 from ppcat.log import SessionLog
 from ppcat.loop import Agent, CheckSpec, new_session, register_skill_tool
+from ppcat.report import render
 from ppcat.retry import RetryingProvider, is_retryable
 from ppcat.provider import (
     Done,
@@ -38,7 +40,15 @@ from ppcat.provider import (
     Turn,
 )
 from ppcat.skills import SkillRegistry
-from ppcat.tools import CancelToken, Tool, ToolRegistry, default_tools, truncate
+from ppcat.tools import (
+    EFFECT_EXTERNAL,
+    EFFECT_IDEMPOTENT,
+    CancelToken,
+    Tool,
+    ToolRegistry,
+    default_tools,
+    truncate,
+)
 
 KERNEL_MODULES = [
     "retry.py",
@@ -241,6 +251,316 @@ class TestResume(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertIn("marker.txt", results[0].data["content"])
         resumed.close()
+
+
+
+# --- 3b. external effects: the window a crash leaves behind -----------------
+
+
+class _CountingTool:
+    """A tool that reports how many times it actually ran.
+
+    Stands in for the one thing a log cannot see: whether the outside world was
+    touched. Every assertion below is about this counter, not about the text.
+    """
+
+    def __init__(self) -> None:
+        self.runs = 0
+        self.registry = ToolRegistry()
+        self.registry.add(
+            Tool(
+                name="post",
+                description="post something to the outside world",
+                parameters={"type": "object", "properties": {"body": {"type": "string"}}},
+                fn=self._run,
+                effect=EFFECT_EXTERNAL,
+            )
+        )
+
+    def _run(self, body: str = "") -> str:
+        self.runs += 1
+        return f"posted:{body}"
+
+
+def _log_with_call(path: Path, call_id: str = "c1") -> SessionLog:
+    """A session that asked for one external call and then died."""
+    log = new_session(path, persona="p", model="t")
+    log.append(USER_MESSAGE, {"text": "post it"})
+    log.append(
+        ASSISTANT_MESSAGE,
+        {"text": "", "tool_calls": [{"id": call_id, "name": "post", "arguments": {"body": "hi"}}]},
+        durable=True,
+    )
+    return log
+
+
+class TestEffectLedger(unittest.TestCase):
+    """A crash inside an effect window must not turn into a second POST.
+
+    The rule this class enforces: re-running a read is free, re-running a write
+    is harmless, re-running an effect is a bug the user pays for.
+    """
+
+    def test_closed_window_is_replayed_not_repeated(self) -> None:
+        path = _tmpdir() / "s.jsonl"
+        log = _log_with_call(path)
+        log.append(EFFECT, {"call_id": "c1", "name": "post", "phase": "begin", "attempt": 1})
+        log.append(
+            EFFECT,
+            {
+                "call_id": "c1",
+                "name": "post",
+                "phase": "done",
+                "attempt": 1,
+                "result": {"call_id": "c1", "name": "post", "content": "posted:hi", "is_error": False},
+            },
+        )
+        log.close()
+
+        tool = _CountingTool()
+        resumed = SessionLog.load(path)
+        agent = Agent(
+            provider=MockProvider([Turn(text="done after resume")]),
+            tools=tool.registry,
+            log=resumed,
+        )
+        result = agent.run(None)
+
+        self.assertEqual(result.stop_reason, "stop")
+        self.assertEqual(tool.runs, 0, "已经发生过的外部副作用不许再打一次")
+        results = [e for e in resumed.events if e.kind == TOOL_RESULT]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].data["content"], "posted:hi")
+        self.assertTrue(results[0].data.get("replayed"), "回放要能认出来，不能冒充新执行")
+        resumed.close()
+
+    def test_open_window_is_reported_not_rerun(self) -> None:
+        path = _tmpdir() / "s.jsonl"
+        log = _log_with_call(path)
+        # begin, then the process died. It may or may not have posted.
+        log.append(EFFECT, {"call_id": "c1", "name": "post", "phase": "begin", "attempt": 1})
+        log.close()
+
+        tool = _CountingTool()
+        resumed = SessionLog.load(path)
+        agent = Agent(
+            provider=MockProvider([Turn(text="asking the user")]),
+            tools=tool.registry,
+            log=resumed,
+        )
+        result = agent.run(None)
+
+        self.assertEqual(result.stop_reason, "stop")
+        self.assertEqual(tool.runs, 0, "状态未知时重跑等于可能重复下单")
+        results = [e for e in resumed.events if e.kind == TOOL_RESULT]
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].data.get("effect_unknown"), "必须明确标出未知状态")
+        self.assertIn("UNKNOWN", results[0].data["content"])
+        self.assertEqual(resumed.pending_tool_calls(), [], "报告了未知状态，就不该继续挂着")
+        resumed.close()
+
+    def test_rerun_unknown_is_a_spoken_decision(self) -> None:
+        path = _tmpdir() / "s.jsonl"
+        log = _log_with_call(path)
+        log.append(EFFECT, {"call_id": "c1", "name": "post", "phase": "begin", "attempt": 1})
+        log.close()
+
+        tool = _CountingTool()
+        resumed = SessionLog.load(path)
+        agent = Agent(
+            provider=MockProvider([Turn(text="retried on purpose")]),
+            tools=tool.registry,
+            log=resumed,
+            rerun_unknown=True,
+        )
+        result = agent.run(None)
+
+        self.assertEqual(result.stop_reason, "stop")
+        self.assertEqual(tool.runs, 1, "显式要求时重跑")
+        begins = [e for e in resumed.events if e.kind == EFFECT and e.data.get("phase") == "begin"]
+        self.assertEqual(len(begins), 2, "重跑要留下第二次窗口")
+        self.assertEqual(begins[-1].data["attempt"], 2)
+        done = [e for e in resumed.events if e.kind == EFFECT and e.data.get("phase") == "done"]
+        self.assertEqual(len(done), 1, "跑完要把窗口关上，否则下次还会问")
+        resumed.close()
+
+    def test_a_fresh_call_opens_and_closes_its_window(self) -> None:
+        path = _tmpdir() / "s.jsonl"
+        tool = _CountingTool()
+        log = new_session(path, persona="p", model="t")
+        agent = Agent(
+            provider=MockProvider(
+                [
+                    Turn(tool_calls=[{"id": "c1", "name": "post", "arguments": {"body": "hi"}}]),
+                    Turn(text="done"),
+                ]
+            ),
+            tools=tool.registry,
+            log=log,
+        )
+        agent.run("post it")
+
+        self.assertEqual(tool.runs, 1)
+        phases = [(e.data.get("phase"), e.data.get("attempt")) for e in log.events if e.kind == EFFECT]
+        self.assertEqual(phases, [("begin", 1), ("done", 1)], "窗口要按顺序开、关")
+        log.close()
+
+    def test_reads_and_idempotent_writes_still_rerun(self) -> None:
+        """The ledger must not become a tax on `ls`."""
+        path = _tmpdir() / "s.jsonl"
+        log = new_session(path, persona="p", model="t")
+        log.append(USER_MESSAGE, {"text": "look"})
+        log.append(
+            ASSISTANT_MESSAGE,
+            {"text": "", "tool_calls": [{"id": "c1", "name": "list_dir", "arguments": {"path": "."}}]},
+            durable=True,
+        )
+        log.close()
+
+        resumed = SessionLog.load(path)
+        workspace = _tmpdir()
+        (workspace / "marker.txt").write_text("hi", encoding="utf-8")
+        agent = Agent(
+            provider=MockProvider([Turn(text="seen")]),
+            tools=default_tools(workspace),
+            log=resumed,
+        )
+        agent.run(None)
+
+        results = [e for e in resumed.events if e.kind == TOOL_RESULT]
+        self.assertEqual(len(results), 1)
+        self.assertNotIn("replayed", results[0].data)
+        self.assertNotIn("effect_unknown", results[0].data)
+        self.assertFalse(
+            [e for e in resumed.events if e.kind == EFFECT],
+            "读操作不该在账本上留痕",
+        )
+        resumed.close()
+
+    def test_builtin_effect_classes_are_the_conservative_ones(self) -> None:
+        tools = default_tools(_tmpdir())
+        self.assertEqual(tools.effect_of("read_file"), "none")
+        self.assertEqual(tools.effect_of("list_dir"), "none")
+        self.assertEqual(tools.effect_of("write_file"), EFFECT_IDEMPOTENT)
+        self.assertEqual(tools.effect_of("edit"), EFFECT_IDEMPOTENT)
+        self.assertEqual(tools.effect_of("bash"), EFFECT_EXTERNAL)
+        self.assertEqual(
+            tools.effect_of("not_a_registered_tool"), EFFECT_EXTERNAL,
+            "没注册的名字不能替它担保",
+        )
+
+
+    def test_the_report_counts_replays_and_unknowns(self) -> None:
+        """事后要能回答「这次续跑有没有重复打出去」，否则账本就是自娱自乐。"""
+        from ppcat.report import analyze
+
+        path = _tmpdir() / "s.jsonl"
+        log = _log_with_call(path)
+        log.append(EFFECT, {"call_id": "c1", "name": "post", "phase": "begin", "attempt": 1})
+        log.append(
+            EFFECT,
+            {
+                "call_id": "c1",
+                "name": "post",
+                "phase": "done",
+                "attempt": 1,
+                "result": {"call_id": "c1", "name": "post", "content": "posted:hi"},
+            },
+        )
+        log.append(
+            ASSISTANT_MESSAGE,
+            {"text": "", "tool_calls": [{"id": "c2", "name": "post", "arguments": {"body": "x"}}]},
+            durable=True,
+        )
+        log.append(EFFECT, {"call_id": "c2", "name": "post", "phase": "begin", "attempt": 1})
+        log.append(LOOP_END, {"reason": "stop", "steps": 1, "cost_usd": 0.0123}, durable=True)
+        log.close()
+
+        tool = _CountingTool()
+        resumed = SessionLog.load(path)
+        Agent(
+            provider=MockProvider([Turn(text="done")]),
+            tools=tool.registry,
+            log=resumed,
+        ).run(None)
+        resumed.close()
+
+        report = analyze(path)
+        self.assertEqual(tool.runs, 0)
+        self.assertEqual(report.effect_replays, 1)
+        self.assertEqual(report.effect_unknowns, 1)
+        # 续跑那一轮自己也会写一条 loop.end，所以这里是累加值。
+        self.assertGreaterEqual(report.reported_cost_usd, 0.0123)
+        self.assertIn("账本回放 1 次", render([report]))
+
+
+class TestCostCap(unittest.TestCase):
+    """A task has a price, and the loop should be able to stop on it."""
+
+    class _PricedProvider(MockProvider):
+        def __init__(self, script, prompt_tokens=1000, completion_tokens=10):
+            super().__init__(script)
+            self.prompt_tokens = prompt_tokens
+            self.completion_tokens = completion_tokens
+
+        def stream(self, messages, tools):
+            from ppcat.provider import Usage
+
+            for chunk in super().stream(messages, tools):
+                if isinstance(chunk, Done):
+                    yield Done(
+                        reason=chunk.reason,
+                        usage=Usage(
+                            prompt_tokens=self.prompt_tokens,
+                            completion_tokens=self.completion_tokens,
+                        ),
+                    )
+                else:
+                    yield chunk
+
+    def test_the_turn_stops_when_the_cap_is_passed(self) -> None:
+        path = _tmpdir() / "s.jsonl"
+        log = new_session(path, persona="p", model="t")
+        seen: list[str] = []
+        agent = Agent(
+            provider=self._PricedProvider(
+                [
+                    Turn(tool_calls=[{"id": "c1", "name": "list_dir", "arguments": {"path": "."}}]),
+                    Turn(text="never reached"),
+                    Turn(text="never reached either"),
+                ],
+                prompt_tokens=10_000,
+                completion_tokens=1_000,
+            ),
+            tools=default_tools(_tmpdir()),
+            log=log,
+            max_cost=0.005,
+            price_in=1.0,
+            price_out=1.0,
+            on_event=lambda kind, data: seen.append(kind),
+        )
+        result = agent.run("go")
+
+        self.assertEqual(result.stop_reason, "cost")
+        self.assertGreaterEqual(result.cost_usd, 0.005)
+        self.assertIn("cost_exceeded", seen)
+        # The batch that was already promised still ran: a cost stop must not
+        # leave half a step's tools unexecuted.
+        self.assertEqual(len([e for e in log.events if e.kind == TOOL_RESULT]), 1)
+        end = [e for e in log.events if e.kind == LOOP_END][-1]
+        self.assertGreater(end.data.get("cost_usd", 0), 0, "总账要落在日志里，不然事后算不出来")
+        log.close()
+
+    def test_no_cap_means_no_behaviour_change(self) -> None:
+        path = _tmpdir() / "s.jsonl"
+        log = new_session(path, persona="p", model="t")
+        agent = Agent(
+            provider=self._PricedProvider([Turn(text="fine")], prompt_tokens=10, completion_tokens=1),
+            tools=default_tools(_tmpdir()),
+            log=log,
+        )
+        self.assertEqual(agent.run("go").stop_reason, "stop")
+        log.close()
 
 
 # --- 4. tools ------------------------------------------------------------
@@ -5455,13 +5775,40 @@ class TestFaceGaze(unittest.TestCase):
     """眼睛看着"有动静的那一边"。"""
 
     def _frame(self, root: Path, name: str, spot: int):
-        import subprocess
+        """写一张 320x240 的 PNG：深底，`spot` 处一个亮圆。只用标准库。
 
-        decoder = self._decoder()
+        以前这里调 ImageMagick 的命令行语法，但 `image_decoder()` 优先选 ffmpeg，
+        于是在装了 ffmpeg 的机器上必挂——生成 fixture 不该依赖被测对象挑中的那个
+        解码器。自己写 PNG 之后，测试在哪台机器上跑都一样。
+        """
+        import struct
+        import zlib
+
+        width, height, radius = 320, 240, 40
+        rows = []
+        for y in range(height):
+            row = bytearray(b"\x00")  # one filter byte per scanline
+            for x in range(width):
+                inside = (x - spot) ** 2 + (y - 120) ** 2 <= radius ** 2
+                row += b"\xe0\xe0\xe0" if inside else b"\x20\x20\x20"
+            rows.append(bytes(row))
+
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return (
+                struct.pack(">I", len(data))
+                + tag
+                + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            )
+
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+            + chunk(b"IEND", b"")
+        )
         path = root / name
-        command = [str(decoder), "-size", "320x240", "xc:#202020", "-fill", "#e0e0e0",
-                   "-draw", f"circle {spot},120 {spot},80", str(path)]
-        subprocess.run(command, check=True, capture_output=True)
+        path.write_bytes(png)
         return path
 
     def _decoder(self) -> str:

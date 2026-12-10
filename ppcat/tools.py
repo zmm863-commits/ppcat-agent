@@ -28,6 +28,22 @@ from typing import Any, Callable
 DEFAULT_MAX_OUTPUT = 6000
 DEFAULT_TIMEOUT_S = 30.0
 
+# --- effect classes --------------------------------------------------------
+#
+# Resuming a crashed session re-runs tool calls whose result never landed. That
+# is correct for a read, harmless for a write with identical arguments, and
+# wrong for anything that already reached the outside world: a retried POST is a
+# second order, not a repair. Every tool therefore declares one of these.
+#
+#   none        pure read -- re-running is always safe
+#   idempotent  same arguments produce the same state -- safe to re-run
+#   external    the effect escapes this process; a replay must come from the
+#               ledger, and an unclosed window must NOT be re-run silently
+EFFECT_NONE = "none"
+EFFECT_IDEMPOTENT = "idempotent"
+EFFECT_EXTERNAL = "external"
+EFFECT_CLASSES = (EFFECT_NONE, EFFECT_IDEMPOTENT, EFFECT_EXTERNAL)
+
 
 def truncate(text: str, limit: int) -> tuple[str, bool]:
     """Head/tail keep, middle dropped. The result never exceeds `limit`.
@@ -74,9 +90,17 @@ class ToolResult:
     is_error: bool = False
     truncated: bool = False
     duration_ms: int = 0
+    # True when the content came from the effect ledger instead of a fresh
+    # execution (crash-resume). The model sees the same text; the difference is
+    # that the outside world was not touched a second time.
+    replayed: bool = False
+    # Set when the effect window was entered but never closed: the tool may or
+    # may not have run. Nothing was re-executed; the model is told so instead of
+    # being handed a comforting lie.
+    effect_unknown: bool = False
 
     def as_event_data(self) -> dict[str, Any]:
-        return {
+        data = {
             "call_id": self.call_id,
             "name": self.name,
             "content": self.content,
@@ -84,6 +108,11 @@ class ToolResult:
             "truncated": self.truncated,
             "duration_ms": self.duration_ms,
         }
+        if self.replayed:
+            data["replayed"] = True
+        if self.effect_unknown:
+            data["effect_unknown"] = True
+        return data
 
 
 @dataclass
@@ -102,6 +131,14 @@ class Tool:
     # name-collision message actionable -- otherwise the author has to grep
     # every installed plugin to find out who took the name.
     owner: str = ""
+    # How a re-run after a crash is allowed to behave. See EFFECT_* above. The
+    # default is the safe-by-accident one: a plugin author who thinks about
+    # nothing gets "none", which is why the kernel's own bash tool is marked
+    # explicitly rather than inheriting it.
+    effect: str = EFFECT_NONE
+
+    def effect_class(self) -> str:
+        return self.effect if self.effect in EFFECT_CLASSES else EFFECT_NONE
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -217,6 +254,7 @@ class ToolRegistry:
         parameters: dict[str, Any],
         max_output_chars: int = DEFAULT_MAX_OUTPUT,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        effect: str = EFFECT_NONE,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def register(fn: Callable[..., Any]) -> Callable[..., Any]:
             self.add(
@@ -227,11 +265,18 @@ class ToolRegistry:
                     fn=fn,
                     max_output_chars=max_output_chars,
                     timeout_s=timeout_s,
+                    effect=effect,
                 )
             )
             return fn
 
         return register
+
+    def effect_of(self, name: str) -> str:
+        """Effect class of a registered tool. Unknown names are treated as
+        external: a tool that is not registered cannot be vouched for."""
+        tool = self._tools.get(str(name or ""))
+        return tool.effect_class() if tool is not None else EFFECT_EXTERNAL
 
     def names(self) -> list[str]:
         """Every registered name, mounted or not."""
@@ -521,6 +566,10 @@ def default_tools(
             fn=lambda command: _bash(root, command),
             timeout_s=60.0,
             max_output_chars=6000,
+            # A shell command can POST, push, send, deploy. We cannot tell an
+            # `ls` from a `curl -X POST`, so the tool is classified by what it
+            # CAN do, not by what it usually does.
+            effect=EFFECT_EXTERNAL,
         )
     )
 
@@ -554,6 +603,7 @@ def default_tools(
                 "required": ["path", "content"],
             },
             fn=lambda path, content: _write(root, path, content),
+            effect=EFFECT_IDEMPOTENT,
         )
     )
 
@@ -578,6 +628,7 @@ def default_tools(
             fn=lambda path, old_string, new_string, replace_all=False: _edit(
                 root, path, old_string, new_string, replace_all
             ),
+            effect=EFFECT_IDEMPOTENT,
         )
     )
 

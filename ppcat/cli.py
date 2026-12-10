@@ -112,6 +112,40 @@ def build_parser() -> argparse.ArgumentParser:
             help="load a plugin (repeatable). Plugins run with the agent's authority: no sandbox.",
         )
         p.add_argument("--skills", default=None, help="directory of skill .md files")
+        p.add_argument(
+            "--max-cost",
+            type=float,
+            default=None,
+            metavar="USD",
+            help=(
+                "stop the turn when accumulated token cost passes this cap "
+                "(default: no cap). Prices come from --price-in/--price-out."
+            ),
+        )
+        p.add_argument(
+            "--price-in",
+            type=float,
+            default=None,
+            metavar="USD_PER_MTOK",
+            help="input price per million tokens, for --max-cost accounting",
+        )
+        p.add_argument(
+            "--price-out",
+            type=float,
+            default=None,
+            metavar="USD_PER_MTOK",
+            help="output price per million tokens, for --max-cost accounting",
+        )
+        p.add_argument(
+            "--rerun-unknown",
+            action="store_true",
+            help=(
+                "on resume, re-run external-effect tool calls whose outcome is "
+                "unknown (a crash inside the window). Default: leave them un-run "
+                "and report the unknown state, because a repeated POST is a second "
+                "order, not a repair."
+            ),
+        )
         # Also accepted after the subcommand, because that is where people put
         # flags. SUPPRESS: a subparser default would overwrite the value the
         # top-level `ppcat --trust-config run` already parsed.
@@ -498,7 +532,26 @@ def _make_sink(quiet: bool):
             )
             sys.stdout.flush()
         elif kind == "resume" and not quiet:
-            sys.stdout.write(f"\n·· [resume] re-running {data['pending_calls']} tool call(s)\n")
+            sys.stdout.write(
+                f"\n·· [resume] {data['pending_calls']} 个未落地的工具调用"
+                f"（外部副作用状态未知的不重跑）\n"
+            )
+            sys.stdout.flush()
+        elif kind == "effect_replay" and not quiet:
+            sys.stdout.write(
+                f"\n·· [effect] {data['name']} 已经打出去过，回放当时的结果，没有再打一次\n"
+            )
+            sys.stdout.flush()
+        elif kind == "effect_unknown" and not quiet:
+            sys.stdout.write(
+                f"\n·· [effect] {data['name']} 上一轮可能已经打出去了 —— "
+                f"状态未知，不重跑；先确认外部到底发生了什么\n"
+            )
+            sys.stdout.flush()
+        elif kind == "cost_exceeded" and not quiet:
+            sys.stdout.write(
+                f"\n·· [cost] 本轮已花 ${data['spent']:.4f}，超过上限 ${data['cap']:.4f}，停在这里\n"
+            )
             sys.stdout.flush()
 
     return sink
@@ -525,11 +578,18 @@ def _wire_cancel() -> CancelToken:
 
 def _summarize(result, started: float) -> None:
     secs = time.monotonic() - started
+    # A scripted provider reports no usage, and "$0.0000" there reads like a
+    # bug rather than "unknown" -- the same mistake the usage report already
+    # avoids.
+    if result.prompt_tokens or result.completion_tokens:
+        cost = f"cost=${getattr(result, 'cost_usd', 0.0):.4f}"
+    else:
+        cost = "cost=n/a"
     print(
         f"\n\n[stop={result.stop_reason} steps={result.steps} "
         f"tools={result.tool_calls} "
         f"in={result.prompt_tokens} out={result.completion_tokens} "
-        f"{secs:.2f}s]",
+        f"{cost} {secs:.2f}s]",
         file=sys.stderr,
     )
     print(f"[log] {result.session_id}", file=sys.stderr)
@@ -600,6 +660,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         on_event=_make_sink(args.quiet),
         auto_summarize=args.auto_summarize is not False,
         check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
+        rerun_unknown=getattr(args, "rerun_unknown", False),
+        max_cost=getattr(args, "max_cost", None),
+        price_in=getattr(args, "price_in", None),
+        price_out=getattr(args, "price_out", None),
     )
     started = time.monotonic()
     try:
@@ -646,6 +710,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
         on_event=_make_sink(args.quiet),
         auto_summarize=args.auto_summarize is not False,
         check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
+        rerun_unknown=getattr(args, "rerun_unknown", False),
+        max_cost=getattr(args, "max_cost", None),
+        price_in=getattr(args, "price_in", None),
+        price_out=getattr(args, "price_out", None),
     )
     follow_up = " ".join(args.message).strip() if args.message else None
     started = time.monotonic()
@@ -908,6 +976,10 @@ def cmd_device(args: argparse.Namespace) -> int:
         cancel=_wire_cancel(),
         on_event=_make_sink(args.quiet),
         auto_summarize=args.auto_summarize is not False,
+        rerun_unknown=getattr(args, "rerun_unknown", False),
+        max_cost=getattr(args, "max_cost", None),
+        price_in=getattr(args, "price_in", None),
+        price_out=getattr(args, "price_out", None),
     )
 
     cancel = _wire_cancel()

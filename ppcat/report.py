@@ -21,6 +21,7 @@ from typing import Any
 from .events import (
     ASSISTANT_MESSAGE,
     COMPACTION,
+    EFFECT,
     ERROR,
     LOOP_END,
     RETRY,
@@ -64,6 +65,16 @@ class SessionReport:
     # Parallelism: how many tool calls the model bundles into one step. High is
     # good -- each extra step is a full round trip that re-sends the history.
     calls_per_step: list[int] = field(default_factory=list)
+    # Crash-resume, counted: how many external calls were served from the effect
+    # ledger instead of being executed again, and how many windows were left
+    # open (state unknown). Non-zero here is a fact about the machine, not a
+    # failure -- but it is the number to look at after a power cut.
+    effect_replays: int = 0
+    effect_unknowns: int = 0
+    # What the loop itself said each turn cost. Kept beside the token-derived
+    # estimate rather than replacing it: when the two disagree, the price table
+    # used at run time is not the one used here.
+    reported_cost_usd: float = 0.0
 
     @property
     def prompt_tokens(self) -> int:
@@ -131,6 +142,9 @@ class SessionReport:
             "tool_failures": len(self.tool_failures),
             "errors": self.errors,
             "stop_reasons": self.stop_reasons,
+            "effect_replays": self.effect_replays,
+            "effect_unknowns": self.effect_unknowns,
+            "reported_cost_usd": round(self.reported_cost_usd, 6),
         }
 
 
@@ -164,6 +178,10 @@ def analyze(path: Path | str) -> SessionReport:
                 )
             )
         elif event.kind == TOOL_RESULT:
+            if data.get("replayed"):
+                report.effect_replays += 1
+            if data.get("effect_unknown"):
+                report.effect_unknowns += 1
             if data.get("is_error"):
                 report.tool_failures.append(
                     {
@@ -180,6 +198,7 @@ def analyze(path: Path | str) -> SessionReport:
             report.errors.append({"seq": event.seq, **data})
         elif event.kind == LOOP_END:
             report.turns += 1
+            report.reported_cost_usd += float(data.get("cost_usd") or 0.0)
             reason = str(data.get("reason") or "?")
             report.stop_reasons[reason] = report.stop_reasons.get(reason, 0) + 1
     return report
@@ -223,6 +242,8 @@ def render(
     total_failures = sum(len(r.tool_failures) for r in reports)
     total_compactions = sum(len(r.compactions) for r in reports)
     total_retries = sum(r.retries for r in reports)
+    total_replays = sum(r.effect_replays for r in reports)
+    total_unknowns = sum(r.effect_unknowns for r in reports)
 
     lines.append("=" * 76)
     readable = len(reports) - len(broken)
@@ -239,6 +260,13 @@ def render(
         f"  轮次 {total_turns}   步 {total_steps}   工具调用 {total_tools}"
         f"   失败 {total_failures}   压缩 {total_compactions}   重试 {total_retries}"
     )
+    if total_replays or total_unknowns:
+        # Only when it happened. A clean session should not carry a zero row that
+        # looks like a warning.
+        lines.append(
+            f"  续跑：账本回放 {total_replays} 次（没重复打出去）"
+            f"   窗口未闭合 {total_unknowns} 次（状态未知，未重跑）"
+        )
     if total_prompt == 0:
         # The built-in scripted providers do not report usage. Printing
         # "$0.0000" there reads like a bug on a user's very first session.
