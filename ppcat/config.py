@@ -45,6 +45,12 @@ _KEYS: dict[str, tuple[str, type]] = {
     "token_limit": ("token_limit", int),
     "max_steps": ("max_steps", int),
     "max_tokens": ("max_tokens", int),
+    # Money, in the same units the loop uses: a cap in USD and the per-million
+    # prices the cap is measured against. `float` because a cap of "0.05" is
+    # the whole point -- an int would round a startup to free.
+    "max_cost": ("max_cost", float),
+    "price_in": ("price_in", float),
+    "price_out": ("price_out", float),
     "retries": ("retries", int),
     "isolate_sessions": ("isolate_sessions", bool),
     # The argparse dests are singular (`--deny-tool` -> deny_tool); the config
@@ -186,6 +192,12 @@ provider = "demo"
 
 # 它是什么、怎么说话。改这里比改代码快。
 persona = "You are a precise engineering assistant. You read before you write."
+
+# 一轮的最贵上限（美元，估算）。超了就停在步边界，reason="cost"。
+# 价格按每百万 token 计；不填就用包里的参考价。
+# max_cost = 0.05
+# price_in = 0.28
+# price_out = 1.10
 
 token_limit = 12000        # 单次请求的上下文预算（token，估算值）
 max_steps = 12             # 一轮最多多少步

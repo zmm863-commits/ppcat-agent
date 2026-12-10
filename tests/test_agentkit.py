@@ -1711,6 +1711,37 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(defaults["token_limit"], 4096)   # int, not string
         self.assertEqual(defaults["skills"], "sk")
 
+    def test_cost_knobs_are_floats_and_reach_the_parser(self) -> None:
+        """max_cost = 0.05 must be five cents, not zero.
+
+        `int("0.05")` raises and the value is skipped -- a cap that silently
+        disappears is worse than no cap, because the user believes it exists.
+        """
+        from ppcat.cli import apply_defaults, build_parser
+        from ppcat.config import load
+
+        path = self._write(
+            "[agent]\nmax_cost = 0.05\nprice_in = 0.28\nprice_out = 1.10\n"
+        )
+        defaults = load(path).as_defaults()
+        self.assertEqual(defaults["max_cost"], 0.05)
+        self.assertIsInstance(defaults["max_cost"], float)
+        self.assertEqual(defaults["price_out"], 1.10)
+
+        parser = build_parser()
+        apply_defaults(parser, defaults)
+        args = parser.parse_args(["web"])
+        self.assertEqual(args.max_cost, 0.05, "Web 壳也要吃同一个上限")
+        self.assertEqual(args.price_in, 0.28)
+
+    def test_a_broken_cost_value_does_not_take_the_config_down(self) -> None:
+        from ppcat.config import load
+
+        path = self._write('[agent]\nmax_cost = "五分"\nprovider = "demo"\n')
+        defaults = load(path).as_defaults()
+        self.assertNotIn("max_cost", defaults)
+        self.assertEqual(defaults["provider"], "demo", "一个坏值不该牵连其他键")
+
     def test_unknown_and_empty_values_are_ignored(self) -> None:
         from ppcat.config import load
 
@@ -2288,6 +2319,36 @@ class TestConfigEndpoints(unittest.TestCase):
         self.assertIn("# keep me", text)
         self.assertIn('model = "agnes-2.5-flash"', text)
         self.assertEqual(self.server.hub.model_label, "openai/agnes-2.5-flash")
+
+
+class TestWebCostCap(unittest.TestCase):
+    """上限在 hub 上，不在页面里：能自己抬上限的页面不算上限。"""
+
+    def test_the_hub_hands_the_cap_to_every_agent(self) -> None:
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import Hub
+
+        workspace = _tmpdir()
+        hub = Hub(
+            workspaces=[workspace],
+            settings=ModelSettings(provider="demo"),
+            max_cost=0.25,
+            price_in=0.5,
+            price_out=2.0,
+        )
+        key = hub.create(0)
+        agent, _, _ = hub.agent(key)
+        self.assertEqual(agent.max_cost, 0.25)
+        self.assertEqual(agent.price_in, 0.5)
+        self.assertEqual(agent.price_out, 2.0)
+
+    def test_no_cap_stays_no_cap(self) -> None:
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import Hub
+
+        hub = Hub(workspaces=[_tmpdir()], settings=ModelSettings(provider="demo"))
+        agent, _, _ = hub.agent(hub.create(0))
+        self.assertIsNone(agent.max_cost, "没配就没有上限，不能凭空造一个")
 
 
 # --- 11g. session isolation -----------------------------------------------

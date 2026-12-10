@@ -352,6 +352,9 @@ class Hub:
         plugins: list[str] | None = None,
         settings: ModelSettings | None = None,
         config_path: Path | None = None,
+        max_cost: float | None = None,
+        price_in: float | None = None,
+        price_out: float | None = None,
     ):
         self.token = token
         # Approval questions to the browser, and the SSE sink of whichever turn
@@ -367,6 +370,11 @@ class Hub:
         self.provider_factory = provider_factory or (lambda log: self.settings.build())
         self.token_limit = token_limit
         self.max_steps = max_steps
+        # The cap lives on the hub, not in the browser: a page that can raise its
+        # own spending limit is not a limit. Same knobs as `ppcat run --max-cost`.
+        self.max_cost = max_cost
+        self.price_in = price_in
+        self.price_out = price_out
         self.lazy_tools = lazy_tools
         self.crossover = crossover
         self.plugin_paths = list(plugins or [])
@@ -639,6 +647,9 @@ class Hub:
             max_steps=self.max_steps,
             token_limit=self.token_limit,
             cancel=session["cancel"],
+            max_cost=self.max_cost,
+            price_in=self.price_in,
+            price_out=self.price_out,
         )
         return agent, session["cancel"], session["log"]
 
@@ -1381,6 +1392,7 @@ def make_handler(hub: Hub):
                         "tool_calls": result.tool_calls,
                         "prompt_tokens": result.prompt_tokens,
                         "completion_tokens": result.completion_tokens,
+                        "cost_usd": round(getattr(result, "cost_usd", 0.0), 6),
                         "session": str(log.path),
                     },
                 )
@@ -1409,6 +1421,9 @@ def serve(
     plugins: list[str] | None = None,
     settings: ModelSettings | None = None,
     config_path: Path | str | None = None,
+    max_cost: float | None = None,
+    price_in: float | None = None,
+    price_out: float | None = None,
 ) -> ThreadingHTTPServer:
     # serve() is a public entry point and it prints Chinese. On a Windows
     # console whose code page is cp1252/cp936 that print raises
@@ -1443,6 +1458,9 @@ def serve(
         plugins=plugins,
         settings=settings,
         config_path=Path(config_path) if config_path else None,
+        max_cost=max_cost,
+        price_in=price_in,
+        price_out=price_out,
     )
     server = ThreadingHTTPServer((host, port), make_handler(hub))
     server.hub = hub  # tests reach in here; nothing in the app depends on it
@@ -1457,6 +1475,8 @@ def serve(
 
         print(f"[ppcat web]   [{i}] {ws}  sessions -> {data_dir(ws) / 'sessions'}")
     print(f"[ppcat web] model -> {model_label}")
+    if max_cost is not None:
+        print(f"[ppcat web] 成本上限 -> ${max_cost} / 轮（超了停在步边界）")
     if token:
         # Fragment, not query: browsers never send `#...` to the server, so the
         # token stays out of access logs and Referer headers. The page exchanges

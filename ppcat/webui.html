@@ -620,8 +620,13 @@ function handle(event, body, onText) {
     loadFiles();   // 产物是这一轮里刚写出来的
     $stats.textContent = data.stop_reason + ' · steps ' + data.steps
       + ' · tools ' + data.tool_calls
-      + ' · in ' + data.prompt_tokens + ' / out ' + data.completion_tokens;
+      + ' · in ' + data.prompt_tokens + ' / out ' + data.completion_tokens
+      + (data.cost_usd ? ' · $' + data.cost_usd.toFixed(4) : '');
     if (data.stop_reason === 'cancelled') appendSys('已中断（日志已保存，可续跑）', 'ok');
+    // 到成本上限不是失败：工作区是干净的，日志也在，可以接着跑。
+    if (data.stop_reason === 'cost') {
+      appendSys('到成本上限（$' + (data.cost_usd || 0).toFixed(4) + '），停在步边界；工作区没留半截，可续跑', 'ok');
+    }
     return;
   }
   if (kind === 'approval') {
