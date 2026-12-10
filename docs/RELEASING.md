@@ -44,7 +44,21 @@ TWINE_PASSWORD=$(cat ~/.pypi-token) \
 twine upload dist/ppcat_agent-0.2.0-py3-none-any.whl dist/ppcat_agent-0.2.0.tar.gz
 ```
 
-（`HTTPS_PROXY` 是本机网络需要；换台机器可以去掉。）
+（`HTTPS_PROXY` 是本机网络需要；换台机器可以去掉。上面的 `0.2.0` 是历史产物，
+发布前按 galley 里的版本号重新构建。）
+
+## 打标签
+
+上传成功后**立刻**打 release tag，别等下一次周期才想起来：
+
+```bash
+VERSION=$(python3 -c "import ppcat; print(ppcat.__version__)")
+git tag -a "v$VERSION" -m "ppcat-agent $VERSION"
+git push git@github.com:zmm863-commits/ppcat-agent.git "v$VERSION"   # HTTPS 推不上去时代理或 SSH
+```
+
+有 tag 才有「哪一版对应哪次改动」；没有 tag 的仓库，用户装到的 `main`
+永远是昨天下午的样子，而 issue 里说的是三个月前。
 
 ## 发布前已验过
 
