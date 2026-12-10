@@ -187,6 +187,7 @@ def register(ctx) -> None:
             "required": ["query"],
         },
         fn=search,
+        effect="none",  # 只读：崩溃后续跑重做一次也无所谓
     )
 
     ctx.add_skill(

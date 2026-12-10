@@ -125,6 +125,7 @@ def register(ctx) -> None:
             "required": ["text"],
         },
         fn=speak_and_face,
+        effect="external",  # 说出去了就是说出去了，重跑等于把同一句再说一遍
     )
 
     ctx.add_tool(
@@ -136,6 +137,7 @@ def register(ctx) -> None:
             "required": ["angle"],
         },
         fn=neck.look,
+        effect="idempotent",  # 同一个角度转两次，结果一样
     )
 
     ctx.add_tool(
@@ -146,6 +148,7 @@ def register(ctx) -> None:
             "properties": {"reason": {"type": "string", "description": "为什么保持安静，一句话"}},
             "required": [],
         },
+        effect="none",  # 它什么都不做，重跑一次也还是什么都不做
         fn=lambda reason="": (
             "保持安静" + (f"（{reason}）" if reason else "") + "（本轮完成，不要再调用工具）"
         ),

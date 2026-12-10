@@ -65,6 +65,7 @@ class PluginContext:
         timeout_s: float = 30.0,
         mounted: bool = True,
         handler: Callable[..., Any] | None = None,
+        effect: str | None = None,
     ) -> Tool:
         # The kernel owns a few names. Taking one would shadow a capability the
         # model and the approval gate assume is the real thing -- refusing it
@@ -82,6 +83,13 @@ class PluginContext:
         fn = fn or handler
         if fn is None:
             raise ValueError("add_tool needs a callable: pass fn=... (or handler=...)")
+        # A plugin tool is `external` unless its author says otherwise. The
+        # kernel's own tools are classified explicitly; a third-party one has not
+        # earned that, and guessing "read-only" on a tool that posts to an API is
+        # how a resume turns into a duplicate. Authors who know better write
+        # effect="none" (pure) or "idempotent" (same args, same state).
+        from .tools import EFFECT_EXTERNAL
+
         return self.tools.add(
             Tool(
                 name=name,
@@ -92,6 +100,7 @@ class PluginContext:
                 timeout_s=timeout_s,
                 mounted=mounted,
                 owner=self.current_plugin or "plugin",
+                effect=effect or EFFECT_EXTERNAL,
             )
         )
 

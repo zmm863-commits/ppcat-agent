@@ -4116,6 +4116,73 @@ class TestCliCommandsRun(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("hello", out.getvalue())
 
+    def test_tools_shows_the_effect_class(self) -> None:
+        """`ppcat tools` 要能回答"它会动什么"，不是只列名字。"""
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["tools"]), 0)
+        text = out.getvalue()
+        bash_line = next(line for line in text.splitlines() if line.startswith("bash"))
+        read_line = next(line for line in text.splitlines() if line.startswith("read_file"))
+        self.assertIn("external", bash_line)
+        self.assertIn("none", read_line)
+        self.assertIn("副作用档", text, "光有标记不够，要有一句图例")
+
+    def test_an_undeclared_plugin_tool_is_conservatively_external(self) -> None:
+        """插件工具没声明副作用档时按 external 处理。
+
+        猜成"只读"最省事，也最容易在续跑时把一次 POST 打成两次。
+        """
+        from ppcat.plugins import PluginContext
+        from ppcat.skills import SkillRegistry
+        from ppcat.tools import ToolRegistry
+
+        ctx = PluginContext(tools=ToolRegistry(), skills=SkillRegistry(), workspace=_tmpdir())
+        ctx.add_tool("post", "post things", {"type": "object", "properties": {}}, lambda: "ok")
+        ctx.add_tool("peek", "look", {"type": "object", "properties": {}}, lambda: "ok", effect="none")
+        self.assertEqual(ctx.tools.effect_of("post"), "external")
+        self.assertEqual(ctx.tools.effect_of("peek"), "none")
+
+    def test_plugin_audit_reports_what_it_really_registers(self) -> None:
+        """声明是知情同意，注册才是行为——审计要打印后者。"""
+        from ppcat.cli import main
+        from ppcat.pluginpkg import installed as installed_plugins
+
+        pkg = _tmpdir() / "auditme"
+        pkg.mkdir()
+        (pkg / "plugin.toml").write_text(
+            '[plugin]\nname = "auditme"\nversion = "1.0.0"\nentry = "plugin.py"\n'
+            'permissions = ["net"]\n',
+            encoding="utf-8",
+        )
+        (pkg / "plugin.py").write_text(
+            "def register(ctx):\n"
+            "    ctx.add_tool('ship', '把它发出去', {'type': 'object', 'properties': {}},\n"
+            "                 lambda: 'shipped')\n"
+            "    ctx.add_command('ping', '直接 ping 一下', lambda arg='': 'pong')\n",
+            encoding="utf-8",
+        )
+        before = dict(installed_plugins())
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["plugin", "audit", str(pkg)])
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("ship", text)
+        self.assertIn("external", text, "没声明档的工具必须显示保守档")
+        self.assertIn("ping", text, "命令也是行为，也要列出来")
+        self.assertIn("net ——", text, "声明的权限要翻译成人话")
+        self.assertIn("值得先读一遍源码", text, "有出进程的动作就该让人先读")
+        self.assertEqual(before, installed_plugins(), "审计不许顺手把插件装上")
+
     def test_tools_without_plugin_still_works(self) -> None:
         from ppcat.cli import main
 

@@ -30,6 +30,7 @@ def register(ctx):
         },
         fn=count_words,
         mounted=True,
+        effect="none",  # 只读：崩溃后续跑重做一次也无所谓
     )
 
     ctx.add_skill(

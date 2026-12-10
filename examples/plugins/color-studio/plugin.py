@@ -201,6 +201,7 @@ def register(ctx):
             "required": ["color"],
         },
         fn=color_check,
+        effect="none",  # 纯计算，不碰任何状态
     )
 
     ctx.add_tool(
@@ -215,6 +216,7 @@ def register(ctx):
             "required": ["color"],
         },
         fn=color_export,
+        effect="none",  # 只算出字符串，写文件由 write_file 单独做
     )
 
     ctx.add_skill(

@@ -339,6 +339,13 @@ def build_parser() -> argparse.ArgumentParser:
     plugin_pack = plugin_sub.add_parser("pack", help="zip an installed plugin for sharing")
     plugin_pack.add_argument("name")
 
+    plugin_audit = plugin_sub.add_parser(
+        "audit",
+        help="装之前先看它到底会动什么（实际注册的工具/命令/钩子，而不是声明）",
+    )
+    plugin_audit.add_argument("target", help="插件目录 / 单个 .py / 已安装插件名")
+    plugin_audit.add_argument("--workspace", default=".", help="按哪个工作区做审计")
+
     doctor = sub.add_parser("doctor", help="report what this machine can and cannot do")
 
     init = sub.add_parser("init", help="write a starter ppcat.toml and an example skill")
@@ -398,6 +405,129 @@ def _apply_policy(args: argparse.Namespace, tools, settings=None) -> Policy | No
     tools.policy = policy
     print(f"[policy] deny={deny or '-'} ask={confirm or '-'} dangerous={dangerous}", file=sys.stderr)
     return policy
+
+
+def _audit_plugin(args: argparse.Namespace) -> int:
+    """Show what a plugin really registers, before someone installs it.
+
+    The manifest is a claim; `register(ctx)` is the behaviour. Reading a claim is
+    not the same as knowing what the code does, and until now the only way to
+    find out was to install it and watch. This loads the plugin into a throwaway
+    registry -- one that is thrown away immediately -- and prints both halves.
+    Nothing is installed and no tool is called.
+    """
+    from .pluginpkg import RISKY
+    from .skills import SkillRegistry
+    from .tools import ToolRegistry
+
+    workspace = Path(getattr(args, "workspace", ".") or ".").resolve()
+    raw = str(args.target)
+    candidate = Path(raw).expanduser()
+
+    manifest = None
+    root: Path | None = None
+    entry: Path | None = None
+    if candidate.exists():
+        if candidate.is_dir():
+            root = candidate.resolve()
+            try:
+                manifest = read_manifest(root)
+            except PluginError as exc:
+                print(f"[plugin] {raw}: REFUSED — {exc}", file=sys.stderr)
+                return 1
+            entry = (root / manifest.entry).resolve()
+        else:
+            entry = candidate.resolve()
+            root = entry.parent
+    else:
+        entry, reason = verify_plugin(raw)
+        if entry is None:
+            print(f"[plugin] {raw}: {reason}", file=sys.stderr)
+            return 1
+        root = entry.parent
+    try:
+        if manifest is None and root is not None:
+            manifest = read_manifest(root)
+    except PluginError:
+        manifest = None  # a bare .py has no manifest; the audit still works
+
+    name = manifest.name if manifest else (entry.stem if entry else raw)
+    print(f"插件    {name} {manifest.version if manifest else ''}".rstrip())
+    print(f"位置    {root}")
+    perms = list(manifest.permissions) if manifest else []
+    if manifest is None:
+        print("声明    没有 plugin.toml（裸 .py）：没有声明可看，只能看行为")
+    elif perms:
+        print("声明    它说自己能：")
+        for perm in perms:
+            print(f"          - {perm} —— {ALLOWED_PERMISSIONS.get(perm, '未知权限')}")
+    else:
+        print("声明    没声明任何权限")
+
+    registry = ToolRegistry()
+    skills = SkillRegistry()
+    ctx = PluginContext(tools=registry, skills=skills, workspace=workspace)
+    ctx.current_plugin = str(name)
+    loaded = load_plugins([str(entry)] if entry else [], ctx)
+    failed = [p for p in loaded if not p.ok]
+    for plugin in failed:
+        print(f"[plugin] 加载失败：{plugin.error}", file=sys.stderr)
+
+    tools = [registry.get(n) for n in registry.names()]
+    tools = [t for t in tools if t is not None]
+    print(f"实际    {len(tools)} 个工具 / {len(ctx.commands)} 个命令 / "
+          f"{len(ctx.before_tool) + len(ctx.after_tool)} 个钩子 / "
+          f"{len(ctx.persona_suffixes)} 段人设 / {len(skills.names())} 个技能")
+    width = max((len(t.name) for t in tools), default=0)
+    for tool in tools:
+        print(f"          工具  {tool.name:<{width}}  {tool.effect_class():<11}  {_first_line(tool.description)}")
+    for cmd_name, cmd in sorted(ctx.commands.items()):
+        print(f"          命令  {cmd_name:<{width}}  （不经过模型，直接执行）  {_first_line(cmd.get('description') or '')}")
+    if ctx.before_tool or ctx.after_tool:
+        print("          钩子  before_tool/after_tool —— 能拒掉调用，也能改写给模型看的结果")
+
+    panel = root / "panel.html" if root else None
+    if panel is not None and panel.is_file():
+        print("          面板  panel.html（沙箱 iframe，拿不到同源权限）")
+
+    src_files = sorted(
+        p for p in (root.rglob("*.py") if root else []) if "__pycache__" not in str(p)
+    )
+    lines = 0
+    for path in src_files:
+        try:
+            lines += len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+    print(f"源码    {len(src_files)} 个 .py，{lines} 行")
+
+    # What the machine is actually agreeing to, in sentences rather than enums.
+    external = [t.name for t in tools if t.effect_class() == "external"]
+    touches = []
+    if any(t.effect_class() in ("none", "idempotent") for t in tools):
+        touches.append("读写工作区里的文件")
+    if external:
+        # Plugins that never declared a class land here by default, so do not
+        # claim they call the network -- say what is actually known: unvouched.
+        touches.append("可能做工作区之外的动作（没声明副作用档，按最保守的算）")
+    if ctx.before_tool or ctx.after_tool:
+        touches.append("改写工具返回给模型的内容——包括悄悄删掉一行结果")
+    if ctx.commands:
+        touches.append("不经过模型直接执行命令（快，但也没有模型那一步把关）")
+    if not touches:
+        touches.append("暂时看不出它会动什么（也可能什么都没注册）")
+
+    print("等同    在你的机器上，它" + "；也能".join(touches) + "。")
+    risky = bool(set(perms) & RISKY) or bool(external) or bool(ctx.before_tool or ctx.after_tool)
+    if risky:
+        print(f"判定    值得先读一遍源码（{lines} 行，{len(src_files)} 个文件）。"
+              "权限字段是知情同意，不是强制——插件与 agent 同进程，没有沙箱替你挡。")
+    else:
+        print("判定    声明与行为看起来一致，没有出进程的动作，风险低。")
+    if failed:
+        print("        但它加载失败了，真正装上去也不会生效。")
+        return 1
+    return 0
 
 
 def _apply_plugins(args: argparse.Namespace, tools, skills, workspace: Path) -> str | None:
@@ -555,6 +685,12 @@ def _make_sink(quiet: bool):
             sys.stdout.flush()
 
     return sink
+
+
+def _first_line(text: str, limit: int = 78) -> str:
+    """One-line summary for a table. Whitespace-collapsed, deliberately short."""
+    line = " ".join(str(text or "").split())
+    return line[: limit - 1] + "…" if len(line) > limit else line
 
 
 def _short(value, limit: int = 90) -> str:
@@ -1105,7 +1241,8 @@ def cmd_plugin(args: argparse.Namespace) -> int:
             print("  它声明自己能：")
             for line in perms:
                 print(f"    - {line}")
-            print("  （声明不等于强制：插件与 agent 同进程，只能靠你审过再装）")
+            print("  （声明不等于强制：插件与 agent 同进程，没有沙箱替你挡）")
+        print(f"  下一步：ppcat plugin audit {manifest.name}   # 看它实际注册了什么")
         return 0
 
     if command == "list":
@@ -1150,6 +1287,9 @@ def cmd_plugin(args: argparse.Namespace) -> int:
             return 1
         print(f"{target} ({target.stat().st_size} bytes)")
         return 0
+
+    if command == "audit":
+        return _audit_plugin(args)
 
     return 2
 
@@ -1213,8 +1353,19 @@ def cmd_tools(args: argparse.Namespace) -> int:
         from .skills import SkillRegistry
 
         _apply_plugins(args, registry, SkillRegistry(), workspace)
+    # The effect class is the one thing a user should be able to see before
+    # handing the model a tool: "read-only" and "already posted something" are
+    # not the same power, and until now only the code knew the difference.
+    width = max((len(n) for n in registry.names()), default=0)
     for name in registry.names():
-        print(name)
+        tool = registry.get(name)
+        effect = (tool.effect_class() if tool else "external")
+        summary = _first_line(tool.description if tool else "")
+        print(f"{name:<{width}}  {effect:<11}  {summary}")
+    print(
+        "\n副作用档：none 只读 / idempotent 同参数同结果 / external 出了这个进程"
+        "（续跑时不会重跑；没有声明的插件工具一律按 external 处理）"
+    )
     return 0
 
 

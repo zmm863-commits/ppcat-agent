@@ -272,6 +272,12 @@ class ToolRegistry:
 
         return register
 
+    def get(self, name: str) -> "Tool | None":
+        """The tool behind a name, mounted or not. Callers that only need the
+        schema use `schema()`; `ppcat tools` needs the effect class and the
+        one-line description, which live on the Tool itself."""
+        return self._tools.get(str(name or ""))
+
     def effect_of(self, name: str) -> str:
         """Effect class of a registered tool. Unknown names are treated as
         external: a tool that is not registered cannot be vouched for."""
