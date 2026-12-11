@@ -161,10 +161,38 @@ class MiMoTTS:
         audio = base64.b64decode(encoded)
         target_dir = self.workdir or Path(tempfile.gettempdir())
         target_dir.mkdir(parents=True, exist_ok=True)
-        path = target_dir / f"tts-{abs(hash(body)) & 0xFFFFFFFF:08x}.wav"
+        # hashlib, not hash(): `hash()` is salted per process (PYTHONHASHSEED),
+        # so every restart recomputed different names and the old wav files
+        # became orphans that nothing would ever delete.
+        import hashlib as _hashlib
+
+        digest = _hashlib.sha256(body.encode("utf-8")).hexdigest()[:8]
+        path = target_dir / f"tts-{digest}.wav"
         path.write_bytes(audio)
         self._cache[body] = path
         return path
+
+    def prune_cache(self, keep_seconds: float = 24 * 3600) -> int:
+        """删掉上次运行留下的 wav。返回删了几个。
+
+        不清理的话，一个每天重启的设备会把临时目录堆成几百兆——而且因为
+        以前用 `hash()` 命名，重启后连"这是同一句话"都认不出来，缓存永远不命中。
+        """
+        import time as _time
+
+        target_dir = self.workdir or Path(tempfile.gettempdir())
+        if not target_dir.is_dir():
+            return 0
+        cutoff = _time.time() - keep_seconds
+        removed = 0
+        for path in target_dir.glob("tts-*.wav"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
 
     def duration(self, wav: Path) -> float:
         """wav 有多长。算不出来返回 0——播放器不依赖这个值。"""
@@ -196,20 +224,19 @@ class MiMoTTS:
         except (urllib.error.URLError, RuntimeError, OSError) as exc:
             return f"没出声：TTS 失败 {type(exc).__name__}: {exc}"
 
+        from .plat import run_bounded
+
         command = self.player or detect_player()
-        try:
-            done = subprocess.run(
-                command.replace("{file}", str(wav)),
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return f"没出声：播放器起不来 {type(exc).__name__}: {exc}"
-        if done.returncode != 0:
-            tail = (done.stderr or done.stdout).strip()[:120]
-            return f"没出声：播放器返回 {done.returncode} {tail}"
+        code, out, err, timed_out = run_bounded(
+            command.replace("{file}", str(wav)), timeout=120
+        )
+        if timed_out:
+            return "没出声：播放器超时（已杀整组进程）"
+        if code == 127:
+            return f"没出声：播放器起不来 {err.strip()[:120]}"
+        if code != 0:
+            tail = (err or out).strip()[:120]
+            return f"没出声：播放器返回 {code} {tail}"
         return f"说：{body}"
 
 

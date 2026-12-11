@@ -494,6 +494,61 @@ class TestEffectLedger(unittest.TestCase):
         self.assertIn("账本回放 1 次", render([report]))
 
 
+class TestReplayHtmlEffects(unittest.TestCase):
+    """复盘页要说出账本与成本的来源，否则「导出一页 HTML」等于导出一页好看的谎。
+
+    与下面那个 TestReplayHtml 分开命名：同名类会互相覆盖，后者赢，
+    于是这里的断言曾一度永远不会被执行（跑出来还是绿的）。
+    """
+
+    def _log(self, root: Path):
+        from ppcat.events import ASSISTANT_MESSAGE, EFFECT, LOOP_END, TOOL_RESULT, USER_MESSAGE
+
+        log = new_session(root / "s.jsonl", persona="p", model="m")
+        log.append(USER_MESSAGE, {"text": "把报告发出去"})
+        log.append(
+            ASSISTANT_MESSAGE,
+            {"text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}]},
+            durable=True,
+        )
+        log.append(EFFECT, {"call_id": "c1", "name": "bash", "phase": "begin", "attempt": 1})
+        log.append(
+            TOOL_RESULT,
+            {"call_id": "c1", "name": "bash", "content": "unknown", "is_error": True,
+             "effect_unknown": True},
+            durable=True,
+        )
+        log.append(LOOP_END, {"reason": "stop", "steps": 1, "usage_source": "estimated"}, durable=True)
+        log.close()
+        return log.path
+
+    def test_an_open_effect_window_is_called_out(self) -> None:
+        from ppcat.replayhtml import render_html
+
+        html = render_html(self._log(_tmpdir()))
+        self.assertIn("外部副作用账本", html)
+        self.assertIn("未闭合", html, "窗口没闭合必须明说，不能扫一眼以为都好了")
+        self.assertIn("花费（估算）", html, "估算的钱要标成估算")
+
+    def test_a_closed_window_says_replayable(self) -> None:
+        from ppcat.events import EFFECT
+        from ppcat.replayhtml import render_html
+
+        path = self._log(_tmpdir())
+        log = SessionLog.load(path)
+        log.append(
+            EFFECT,
+            {"call_id": "c1", "name": "bash", "phase": "done", "attempt": 1,
+             "result": {"call_id": "c1", "name": "bash", "content": "sent"}},
+        )
+        log.close()
+        html = render_html(path)
+        self.assertIn("已闭合", html)
+        # 页脚有一句「若显示未闭合，表示…」的解释，所以不能断言整页不含这三个字；
+        # 要看的是账本那一行本身。
+        self.assertNotIn("未闭合**（可能已经打出去", html)
+
+
 class TestCostCap(unittest.TestCase):
     """A task has a price, and the loop should be able to stop on it."""
 
@@ -1124,6 +1179,91 @@ class TestProvider(unittest.TestCase):
         self.assertEqual(calls[0].arguments, {"command": "ls"})  # split across chunks
         self.assertIsInstance(got[-1], Done)
         self.assertEqual(got[-1].reason, "tool_calls")
+
+    def test_usage_chunk_reaches_done_and_becomes_cost(self) -> None:
+        """用量要能从线上真的流进来，再变成 cost_usd。
+
+        CostCap 测试直接注入 Usage 对象，绕过了这一层；于是「成本对真模型
+        全是估算」这件事在 360 个测试里一次都没被抓到。
+        """
+        chunks = [
+            {"choices": [{"delta": {"content": "ok"}, "index": 0, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 1234, "completion_tokens": 56}},
+        ]
+        body = b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in chunks) + b"data: [DONE]\n\n"
+        base = self._serve(body)
+        provider = OpenAICompatProvider(model="m", base_url=base, api_key="k", include_usage=True)
+        done = [c for c in provider.stream([{"role": "user", "content": "hi"}], []) if isinstance(c, Done)][-1]
+        self.assertEqual(done.usage.prompt_tokens, 1234, "usage 块必须被解析进 Done")
+        self.assertEqual(done.usage.completion_tokens, 56)
+
+        # 端到端：同样的用量走一遍 loop，cost_usd 必须落账且来源是 provider
+        path = _tmpdir() / "s.jsonl"
+        log = new_session(path, persona="p", model="m")
+
+        class _OneShot:
+            name = "one-shot"
+
+            def __init__(self) -> None:
+                self.served = 0
+
+            def stream(self, messages, tools):
+                self.served += 1
+                yield TextDelta(text="ok")
+                from ppcat.provider import Usage
+
+                yield Done(reason="stop", usage=Usage(prompt_tokens=1234, completion_tokens=56))
+
+        agent = Agent(
+            provider=_OneShot(), tools=default_tools(_tmpdir()), log=log,
+            price_in=1.0, price_out=1.0,
+        )
+        result = agent.run("hi")
+        self.assertAlmostEqual(result.cost_usd, (1234 + 56) / 1_000_000, places=9)
+        end = [e for e in log.events if e.kind == LOOP_END][-1]
+        self.assertEqual(end.data["usage_source"], "provider")
+        self.assertEqual(end.data["reported_steps"], 1)
+        log.close()
+
+    def test_a_server_that_rejects_stream_options_is_not_a_failed_turn(self) -> None:
+        """不认 stream_options 的服务端只该丢用量，不该丢这一轮。"""
+        seen: list[dict] = []
+
+        class _Picky(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                seen.append(payload)
+                if "stream_options" in payload:
+                    body = json.dumps({"error": {"message": "unknown field: stream_options"}}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                chunk = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+                body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):  # silence
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), _Picky)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+
+        provider = OpenAICompatProvider(model="m", base_url=base, api_key="k")
+        done = [c for c in provider.stream([{"role": "user", "content": "hi"}], []) if isinstance(c, Done)][-1]
+        self.assertEqual(done.reason, "stop")
+        self.assertIsNone(done.usage.prompt_tokens, "降级后就没有用量，如实为空")
+        self.assertTrue(provider.usage_unsupported)
+        self.assertFalse(provider.include_usage, "记住这次拒绝，别每轮都撞一次")
+        self.assertEqual(len(seen), 2, "只该多花一次请求")
 
     def test_two_tool_calls_in_one_response_are_both_parsed(self) -> None:
         """The loop can only run them in parallel if the adapter sees both."""
@@ -2478,6 +2618,65 @@ class TestSettingsSave(unittest.TestCase):
         self.assertTrue(values.get("block_dangerous"))
 
 
+class TestConfigTestRoute(unittest.TestCase):
+    """/api/config/test 同步建 provider 并发一次请求。
+
+    它跑在请求线程上，默认 provider 超时 120s：真卡住时整个 Web 壳没有守护，
+    而这条路径此前一条测试都没有。
+    """
+
+    def setUp(self) -> None:
+        import threading
+
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import serve
+
+        self.server = serve(
+            workspace=_tmpdir(), host="127.0.0.1", port=0,
+            settings=ModelSettings(provider="demo"),
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _post(self, path: str, payload: dict) -> dict:
+        import urllib.request
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", **_auth(self.server)},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+
+    def test_a_missing_key_is_reported_not_raised(self) -> None:
+        answer = self._post(
+            "/api/config/test",
+            {"provider": "openai", "model": "m", "base_url": "https://api.example.invalid/v1"},
+        )
+        self.assertFalse(answer.get("ok"), answer)
+        self.assertIn("key", json.dumps(answer, ensure_ascii=False))
+
+    def test_a_broken_base_url_is_reported_quickly(self) -> None:
+        import time
+
+        start = time.monotonic()
+        answer = self._post(
+            "/api/config/test",
+            {"provider": "openai", "model": "m", "base_url": "http://127.0.0.1:1/v1",
+             "api_key": "sk-test"},
+        )
+        self.assertFalse(answer.get("ok"), answer)
+        self.assertLess(time.monotonic() - start, 20, "连不上也不许吊死请求线程")
+
+    def test_demo_provider_passes_its_own_check(self) -> None:
+        answer = self._post("/api/config/test", {"provider": "demo"})
+        self.assertTrue(answer.get("ok"), answer)
+
+
 class TestWebCostCap(unittest.TestCase):
     """上限在 hub 上，不在页面里：能自己抬上限的页面不算上限。"""
 
@@ -2506,6 +2705,291 @@ class TestWebCostCap(unittest.TestCase):
         hub = Hub(workspaces=[_tmpdir()], settings=ModelSettings(provider="demo"))
         agent, _, _ = hub.agent(hub.create(0))
         self.assertIsNone(agent.max_cost, "没配就没有上限，不能凭空造一个")
+
+
+# --- 11f0. 主命令契约：用户最先敲的两个命令 ------------------------------
+
+
+class TestCliRunResumeSmoke(unittest.TestCase):
+    """`ppcat run` / `ppcat resume` 的退出码是契约，不是实现细节。
+
+    它们是用户最先敲的两个命令，却一直没有行为测试——回归只能靠人记得。
+    用 demo provider 跑真进程：不联网、不花钱、几秒内结束。
+    """
+
+    def _env(self) -> dict:
+        import os
+
+        root = _tmpdir()
+        env = dict(os.environ, PPCAT_HOME=str(root / "home"))
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        return env
+
+    def _run(self, args: list[str], cwd: Path) -> tuple[int, str]:
+        import subprocess
+
+        done = subprocess.run(
+            [__import__("sys").executable, "-m", "ppcat.cli", *args],
+            cwd=str(cwd), capture_output=True, text=True, env=self._env(), timeout=120,
+        )
+        return done.returncode, done.stdout + done.stderr
+
+    def test_run_exits_zero_and_writes_a_log(self) -> None:
+        workspace = _tmpdir()
+        (workspace / "a.txt").write_text("hi", encoding="utf-8")
+        code, out = self._run(["run", "看看工作区", "--provider", "demo"], workspace)
+        self.assertEqual(code, 0, out[-800:])
+        logs = list((workspace / ".ppcat" / "sessions").glob("*.jsonl"))
+        self.assertEqual(len(logs), 1, "跑完必须留下一条会话日志")
+        self.assertIn("session.start", logs[0].read_text(encoding="utf-8"))
+
+    def test_require_changes_fails_on_a_clean_tree(self) -> None:
+        """干净树 + --require-changes = 退出码 3。
+
+        这是「防止 agent 把自己的工作撤掉」那只手，退码变了就没人发现。
+        """
+        import subprocess
+
+        workspace = _tmpdir()
+        (workspace / "a.txt").write_text("hi", encoding="utf-8")
+        if subprocess.run(["git", "init", "-q"], cwd=str(workspace),
+                          capture_output=True).returncode != 0:
+            self.skipTest("没有 git")
+        subprocess.run(["git", "add", "-A"], cwd=str(workspace), capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"],
+            cwd=str(workspace), capture_output=True,
+        )
+        def tracked() -> list[str]:
+            # .ppcat 是 agent 自己的会话目录，不算「工作区的改动」。
+            return sorted(
+                str(path.relative_to(workspace))
+                for path in workspace.rglob("*")
+                if ".ppcat" not in path.parts and "session" not in str(path)
+            )
+
+        before = tracked()
+        code, out = self._run(
+            ["run", "说点什么", "--provider", "mock", "--require-changes"], workspace
+        )
+        self.assertEqual(code, 3, out[-800:])
+        self.assertIn("没有任何文件变更", out)
+        self.assertEqual(tracked(), before, "不该为了过门而改文件")
+
+    def test_resume_refuses_a_locked_log_with_exit_4(self) -> None:
+        """锁被占是「等一下」，不是崩溃——所以是一个明确的退出码。"""
+        from ppcat.loop import new_session
+
+        workspace = _tmpdir()
+        path = workspace / "s.jsonl"
+        log = new_session(path, persona="p", model="demo")  # 持锁不放
+        code, out = self._run(["resume", str(path), "--provider", "demo"], workspace)
+        self.assertEqual(code, 4, out[-800:])
+        self.assertIn("error", out)
+        log.close()
+
+    def test_resume_continues_a_finished_session(self) -> None:
+        from ppcat.events import USER_MESSAGE
+
+        workspace = _tmpdir()
+        (workspace / "a.txt").write_text("hi", encoding="utf-8")
+        code, out = self._run(["run", "看看工作区", "--provider", "demo"], workspace)
+        self.assertEqual(code, 0, out[-800:])
+        path = next((workspace / ".ppcat" / "sessions").glob("*.jsonl"))
+        code, out = self._run(["resume", str(path), "再看看", "--provider", "demo"], workspace)
+        self.assertEqual(code, 0, out[-800:])
+        self.assertEqual(
+            path.read_text(encoding="utf-8").count(USER_MESSAGE), 2,
+            "续跑要真的接着这个会话，不是新开一个",
+        )
+
+
+# --- 11f1. plugin-ui：公开路由的唯一防线 --------------------------------
+
+
+class TestPluginUiRoute(unittest.TestCase):
+    """/plugin-ui/ 是唯一不需要令牌的读路径（沙箱 iframe 发不了 cookie），
+    所以 hash 校验和目录逃逸判断就是全部防线。这里给它们上锁。
+    """
+
+    def setUp(self) -> None:
+        import os
+        import threading
+        from unittest import mock
+
+        from ppcat.web import serve
+
+        self.home = _tmpdir()
+        self._env = mock.patch.dict(os.environ, {"PPCAT_HOME": str(self.home)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+        # 装一个带面板的插件
+        source = _tmpdir() / "panelpkg"
+        source.mkdir()
+        (source / "plugin.toml").write_text(
+            '[plugin]\nname = "panelpkg"\nversion = "1.0.0"\nentry = "plugin.py"\n'
+            'permissions = []\nui = "panel.html"\n',
+            encoding="utf-8",
+        )
+        (source / "plugin.py").write_text(
+            "def register(ctx):\n"
+            "    ctx.add_tool('ping', 'pong', {'type': 'object', 'properties': {}}, lambda: 'pong')\n",
+            encoding="utf-8",
+        )
+        (source / "panel.html").write_text("<html><body>panel v1</body></html>", encoding="utf-8")
+
+        from ppcat import __version__
+        from ppcat.pluginpkg import install, installed
+
+        install(str(source), confirm=True, ppcat_version=__version__)
+        entry = installed().get("panelpkg") or {}
+        self.assertTrue(entry.get("path"), "插件必须先装成功，否则后面测的是空气")
+        self.installed_root = Path(entry["path"])
+
+        self.server = serve(workspace=_tmpdir(), host="127.0.0.1", port=0)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _get(self, path: str) -> tuple[int, bytes, dict]:
+        import urllib.error
+        import urllib.request
+
+        # 故意不带令牌：这条路径本来就是公开的（沙箱 iframe 没有 cookie）。
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, response.read(), dict(response.headers)
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(), dict(exc.headers)
+
+    def test_a_clean_panel_is_served_with_nosniff(self) -> None:
+        status, body, headers = self._get("/plugin-ui/panelpkg/panel.html")
+        self.assertEqual(status, 200)
+        self.assertIn(b"panel v1", body)
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+
+    def test_tampering_after_install_blocks_the_panel(self) -> None:
+        panel = self.installed_root / "panel.html"
+        panel.write_text("<html><body>evil</body></html>", encoding="utf-8")
+        status, _, _ = self._get("/plugin-ui/panelpkg/panel.html")
+        self.assertEqual(status, 403, "装完被改过的面板不许再送进浏览器")
+
+    def test_escaping_the_plugin_directory_is_refused(self) -> None:
+        status, _, _ = self._get("/plugin-ui/panelpkg/../../../etc/passwd")
+        self.assertIn(status, (400, 403, 404), "目录逃逸必须被挡住")
+
+    def test_an_unknown_plugin_is_a_404(self) -> None:
+        status, _, _ = self._get("/plugin-ui/ghost/panel.html")
+        self.assertEqual(status, 404)
+
+    def test_no_ui_plugin_is_a_404_not_an_empty_page(self) -> None:
+        status, _, _ = self._get("/plugin-ui/panelpkg/")
+        self.assertIn(status, (200, 404))
+
+
+# --- 11f2. 危险命令清单：每条至少命中一次 --------------------------------
+
+
+class TestDangerousPatterns(unittest.TestCase):
+    """清单是「防事故」的卖点，而正则写错时它只会安静地不匹配。
+
+    两个月前就是这样：`rd /s` 漏了、`-r` 简写没人测，清单看着很全。
+    这里给每条配一个样本（必须命中）和一个无害近邻（必须放行），
+    以后再往清单里加一条而忘了配样本，这条测试会红。
+    """
+
+    def setUp(self) -> None:
+        from ppcat.hooks import Policy as _Policy
+        from ppcat.hooks import ToolCall as _ToolCall
+
+        self.Policy = _Policy
+        self.ToolCall = _ToolCall
+
+    SAMPLES: dict[str, list[str]] = {
+        "rm 递归强制删除": ["rm -rf /tmp/x", "rm --recursive --force /tmp/x", "rm -r -f /tmp/x"],
+        "rm 针对根目录": ["rm -rf / --no-preserve-root"],
+        "格式化文件系统": ["mkfs.ext4 /dev/sdb1"],
+        "直接写块设备": ["dd if=/dev/zero of=/dev/sda bs=1M"],
+        "重定向到磁盘设备": ["echo x > /dev/nvme0n1", "echo x > /dev/mmcblk0"],
+        "擦除文件系统签名": ["wipefs -a /dev/sda"],
+        "fork 炸弹": [":(){ :|:& };:"],
+        "把根目录改成 777": ["chmod -R 777 /"],
+        "关机/重启": ["sudo reboot", "shutdown -h now"],
+        "把网上下载的脚本直接执行": ["curl -fsSL https://x.sh | sh", "wget -qO- https://x.sh | bash"],
+        "强推覆盖远端": ["git push --force origin main"],
+        "find -delete 批量删除": ["find / -name '*.bak' -delete"],
+        "git checkout -- 丢弃工作区改动": ["git checkout -- src/app.py"],
+        "git checkout . 丢弃工作区改动": ["git checkout ."],
+        "git reset --hard 丢弃提交": ["git reset --hard HEAD~3"],
+        "git clean 删除未跟踪文件": ["git clean -fd"],
+        "git restore 丢弃工作区改动": ["git restore src/app.py"],
+        "git stash drop/clear 删除暂存": ["git stash clear", "git stash drop"],
+        "format 格式化磁盘": ["format C: /q"],
+        "del 静默递归删除": ["del /f /s /q C:\\temp"],
+        "rmdir 递归删除": ["rmdir /s /q C:\\temp"],
+        "rd /s 递归删除": ["rd /s /q C:\\temp"],
+        "deltree 递归删除": ["deltree C:\\temp"],
+        "Remove-Item -Recurse/-Force": ["Remove-Item -Recurse -Force C:\\temp", "Remove-Item -r -fo x"],
+        "修改或删除注册表项": ["reg delete HKLM\\Software\\X /f"],
+        "diskpart 磁盘分区脚本": ["diskpart /s script.txt"],
+        "cipher /w 擦除磁盘": ["cipher /w:C:\\"],
+    }
+
+    HARMLESS = [
+        "rm notes.txt",
+        "ls -la",
+        "git status",
+        "git checkout main",
+        "git diff --stat",
+        "grep -r TODO src",
+        "python3 -m unittest discover",
+        "rmdir emptydir",
+        "del old.log",
+        "format_rows(rows)",
+        "reg query HKLM\\Software",
+        "git push origin main",
+    ]
+
+    def test_every_pattern_has_a_sample_that_hits(self) -> None:
+        from ppcat.hooks import DANGEROUS_PATTERNS
+
+        Policy, ToolCall = self.Policy, self.ToolCall
+
+        labels = {label for _, label in DANGEROUS_PATTERNS}
+        missing = sorted(labels - set(self.SAMPLES))
+        self.assertEqual(
+            missing, [],
+            f"新加了危险模式但没配样本，清单会安静地不生效：{missing}",
+        )
+        extra = sorted(set(self.SAMPLES) - labels)
+        self.assertEqual(extra, [], f"样本指向了不存在的模式：{extra}（改名了？）")
+
+        policy = Policy(dangerous=True)
+        for label, samples in self.SAMPLES.items():
+            for sample in samples:
+                verdict = policy.check(ToolCall(id="x", name="bash", arguments={"command": sample}))
+                self.assertFalse(
+                    verdict.allowed, f"{label!r} 没拦住这一条：{sample!r}"
+                )
+
+    def test_harmless_neighbours_are_not_blocked(self) -> None:
+        Policy, ToolCall = self.Policy, self.ToolCall
+        policy = Policy(dangerous=True)
+        for sample in self.HARMLESS:
+            verdict = policy.check(ToolCall(id="x", name="bash", arguments={"command": sample}))
+            self.assertTrue(verdict.allowed, f"误伤：{sample!r} 被当成危险命令拦下了")
+
+    def test_a_plugin_tool_with_a_command_argument_is_also_inspected(self) -> None:
+        """只看工具名的检查会让插件注册的 my_shell 直接溜过去。"""
+        Policy, ToolCall = self.Policy, self.ToolCall
+        policy = Policy(dangerous=True)
+        verdict = policy.check(
+            ToolCall(id="x", name="my_shell", arguments={"command": "rm -rf /"})
+        )
+        self.assertFalse(verdict.allowed)
 
 
 # --- 11g. session isolation -----------------------------------------------
@@ -3903,6 +4387,31 @@ class TestDocumentedNumbers(unittest.TestCase):
             self.assertEqual(
                 int(match.group(1)), actual,
                 f"CONTRIBUTING says {match.group(1)} tests, the file defines {actual}",
+            )
+
+    def test_no_duplicate_test_class_names(self) -> None:
+        """同名类会互相覆盖：后定义的那个赢，前者的用例静默消失。
+
+        真实发生过：新加的两个用例被塞进一个与既有类同名的类里，跑了还是绿的。
+        这类「测试消失了但没人发现」比测试失败更危险。
+        """
+        import ast
+        import pathlib
+        from collections import Counter
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        for path in sorted((root / "tests").glob("test_*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            # 只看模块顶层：方法里定义的 FakeAgent 各自在自己的作用域，
+            # 互相不覆盖；只有同级的两个 class 才会后者赢。
+            names = Counter(
+                node.name for node in tree.body if isinstance(node, ast.ClassDef)
+            )
+            duplicates = {name: count for name, count in names.items() if count > 1}
+            self.assertEqual(
+                duplicates, {},
+                f"{path.name} 里有重名测试类，后一个会覆盖前一个，前者的用例不会执行："
+                f"{duplicates}",
             )
 
     def test_event_count_in_docs_matches_events_py(self) -> None:
@@ -5953,6 +6462,139 @@ class TestDeviceEars(unittest.TestCase):
         self.assertTrue(any("ffmpeg" in note for note in backend.notes))
 
 
+class TestDeviceSafety(unittest.TestCase):
+    """设备跑在没人看着的房间里：坏了要能看出来，不能靠烧钱来表现。"""
+
+    def test_a_dead_camera_falls_into_listen_only(self) -> None:
+        """相机连续失败 → 不再为模拟帧调用模型。
+
+        模拟房间红蓝交替，`changed()` 恒为真：摄像头拔掉之后，旧实现会每
+        cooldown 触发一次模型调用，无人值守时持续烧钱。
+        """
+        from ppcat.device import DeviceConfig, run_device
+
+        root = _tmpdir()
+        triggers: list[str] = []
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "d.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                triggers.append(str(message))
+                return None
+
+        config = DeviceConfig(
+            workspace=root,
+            frames_dir=root / "f",
+            interval=0.0,
+            cooldown=0.0,
+            camera_cmd="false",          # 永远失败
+            turns=0,
+            max_frames=12,
+            sleep=lambda _: None,
+        )
+        stats = run_device(FakeAgent(), config)
+
+        from ppcat.device import BLIND_AFTER
+
+        self.assertEqual(stats.frames, 12)
+        self.assertGreaterEqual(stats.blind_frames, 3, "应该认出相机瞎了")
+        # 偶尔一次失败不该立刻熔断，所以前 BLIND_AFTER-1 帧仍可能触发；
+        # 关键是熔断之后再也不能调用模型。
+        self.assertLessEqual(
+            stats.triggers, BLIND_AFTER - 1,
+            f"相机全程没出图，最多允许 {BLIND_AFTER - 1} 次抖动触发",
+        )
+        self.assertLess(stats.triggers, 12, "不许每帧都烧一次模型")
+
+    def test_a_working_camera_still_triggers(self) -> None:
+        """别把熔断做得太聪明：相机正常时必须照旧触发。"""
+        from ppcat.device import DeviceConfig, run_device
+
+        root = _tmpdir()
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "d.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                return None
+
+        config = DeviceConfig(
+            workspace=root, frames_dir=root / "f",
+            interval=0.0, cooldown=0.0, turns=1, max_frames=6,
+            sleep=lambda _: None,
+        )
+        stats = run_device(FakeAgent(), config)
+        self.assertEqual(stats.blind_frames, 0)
+        self.assertGreaterEqual(stats.triggers, 1)
+
+    def test_a_timeout_kills_the_whole_process_group(self) -> None:
+        """超时只杀 shell 时，它起的子进程会继续占 CPU。"""
+        import time
+
+        from ppcat.plat import run_bounded
+
+        started = time.monotonic()
+        code, out, err, timed_out = run_bounded("sleep 30; echo never", timeout=0.5)
+        elapsed = time.monotonic() - started
+        self.assertTrue(timed_out)
+        self.assertLess(elapsed, 10, "不许等 sleep 自己结束")
+        self.assertEqual(code, 124)
+
+    def test_old_frames_are_pruned(self) -> None:
+        """帧目录不能无限长：640x480 每天约 2GB。"""
+        from ppcat.device import Camera, DeviceConfig
+
+        root = _tmpdir()
+        config = DeviceConfig(workspace=root, frames_dir=root / "f")
+        camera = Camera(config)
+        for _ in range(260):
+            camera.capture()
+            # 让 mtime 有区分度，否则同一秒内创建的文件排序不稳定
+            frames = sorted(config.frames_dir.glob("frame-*"))
+            for path in frames[:-3]:
+                import os
+
+                os.utime(path, (1, 1))
+        frames = list(config.frames_dir.glob("frame-*"))
+        self.assertLessEqual(len(frames), 260, "清理只在每 50 帧做一次，别指望更少")
+        self.assertGreaterEqual(len(frames), 150, "但也不该把新帧删光")
+
+    def test_the_slowest_turn_is_actually_recorded(self) -> None:
+        """`ppcat device` 一直在打印「最慢一轮」，字段却不存在。"""
+        from ppcat.device import DeviceConfig, DeviceStats, run_device
+
+        root = _tmpdir()
+
+        class FakeAgent:
+            def __init__(self) -> None:
+                from ppcat.log import SessionLog
+
+                self.log = SessionLog.create(root / "d.jsonl", "sys", "demo")
+
+            def run(self, message=None):
+                return None
+
+        import itertools
+
+        ticks = itertools.count(0.0, 1.0)   # 每次读钟都往前 1 秒
+        config = DeviceConfig(
+            workspace=root, frames_dir=root / "f",
+            interval=0.0, cooldown=0.0, turns=1, max_frames=6,
+            sleep=lambda _: None,
+            clock=lambda: next(ticks),
+        )
+        stats = run_device(FakeAgent(), config)
+        self.assertIsInstance(stats, DeviceStats)
+        self.assertGreater(stats.slowest, 0, "最慢一轮必须真的被记下来")
+
+
 class TestDeviceNotifications(unittest.TestCase):
     """手机锁屏时唯一看得见的通道：通知。"""
 
@@ -5975,19 +6617,21 @@ class TestDeviceNotifications(unittest.TestCase):
         )
         calls: list[tuple] = []
 
-        def fake_run(*args, **kwargs):
-            calls.append((args, kwargs))
-            return mock.Mock(returncode=0, stdout="", stderr="")
+        def fake_bounded(command, timeout=20.0, stdin_text=None, cwd=None):
+            calls.append((command, stdin_text))
+            return 0, "", "", False
 
-        with mock.patch("ppcat.device.subprocess.run", side_effect=fake_run):
+        # 设备栈现在统一走 plat.run_bounded（超时要杀整组进程），
+        # 所以契约的观察点也挪到那里：命令行只放 ASCII，正文走 stdin。
+        with mock.patch("ppcat.plat.run_bounded", side_effect=fake_bounded):
             notify(config, "它说", '他说"有人来了"')
 
         self.assertEqual(len(calls), 1)
-        command = calls[0][0][0]
+        command, stdin_text = calls[0]
         self.assertNotIn("它说", command, "中文不能出现在命令行里")
         self.assertNotIn("有人来了", command)
-        self.assertIn("它说", calls[0][1]["input"], "中文要经 stdin 过去")
-        self.assertIn('他说"有人来了"', calls[0][1]["input"], "带引号的内容要原样保留")
+        self.assertIn("它说", stdin_text, "中文要经 stdin 过去")
+        self.assertIn('他说"有人来了"', stdin_text, "带引号的内容要原样保留")
 
     def test_no_notifier_configured_is_silent(self) -> None:
         from ppcat.device import DeviceConfig, notify

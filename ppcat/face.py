@@ -80,14 +80,6 @@ class Face:
                     merged[key] = settings_module.clamp(key, value)
             return merged
         return settings_module.save(Path(str(self._settings_path)), changes)
-        self._state: dict[str, Any] = {
-            "face": "idle",
-            "text": "",
-            "gaze": 0.0,      # -1 看左 .. 1 看右
-            "seen": 0,
-            "spoke": 0,
-            "since": 0.0,
-        }
 
     def show(
         self,
@@ -115,6 +107,9 @@ class Face:
             return
         with self._lock:
             self._typed.append(body)
+            # 上限：/say 没有鉴权（局域网内谁都能发），没有上限的话
+            # 一个循环请求就能把设备内存灌满。留最近 50 条足够用。
+            del self._typed[:-50]
 
     def push_log(self, line: str) -> None:
         body = str(line).strip()

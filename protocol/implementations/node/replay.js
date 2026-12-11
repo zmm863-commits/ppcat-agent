@@ -5,7 +5,7 @@ const events = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8')
   .split('\n').filter(l => l.trim()).map(l => JSON.parse(l));
 
 const known = new Set(['session.start','user.message','assistant.message','tool.result',
-                       'loop.end','compaction','retry','check.result']);
+                       'effect','loop.end','compaction','retry','check.result','error']);
 const kept = events.filter(e => known.has(e.kind));
 const start = kept.find(e => e.kind === 'session.start');
 const system = start ? (start.data.system || '') : '';
@@ -57,7 +57,13 @@ const compactions = kept.filter(e => e.kind === 'compaction').map(e => ({
   seq: e.seq, covered_prefix: e.data.covered_prefix, has_summary: !!e.data.summary_message,
 }));
 
+// 两阶段副作用窗口：begin 在执行前，done 在返回后并带 result。
+const effects = kept.filter(e => e.kind === 'effect').map(e => ({
+  seq: e.seq, call_id: e.data.call_id, name: e.data.name, phase: e.data.phase,
+  attempt: e.data.attempt ?? 1, has_result: !!e.data.result,
+}));
+
 console.log(JSON.stringify({
   protocol: 'agentlog/1', system, messages, pending,
-  terminal, compactions, events: kept.length,
+  terminal, compactions, effects, events: kept.length,
 }, null, 2));

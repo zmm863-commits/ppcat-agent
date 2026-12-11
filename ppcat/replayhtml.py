@@ -27,6 +27,7 @@ from .events import (
     ASSISTANT_MESSAGE,
     CHECK,
     COMPACTION,
+    EFFECT,
     ERROR,
     LOOP_END,
     RETRY,
@@ -74,11 +75,15 @@ def _bar(value: int, peak: int, colour: str) -> str:
 
 def _header(model: str, started: str, steps: int, report) -> str:
     cost = report.cost()
+    # 成本是估算还是 provider 报的，直接写在标签上：一个看起来精确、其实靠估算
+    # 的数字，比一个明确写着「估算」的数字更容易被当真。
+    estimated = report.usage_sources.get("estimated", 0)
+    cost_label = "花费（估算）" if estimated or not report.usage_sources else "花费"
     cells = [
         ("总输入 token", f"{report.prompt_tokens:,}"),
         ("总输出 token", f"{report.completion_tokens:,}"),
         ("工具调用", f"{report.tool_call_count}"),
-        ("估算花费", f"${cost:.4f}"),
+        (cost_label, f"${cost:.4f}"),
     ]
     cards = "".join(
         f'<td style="padding:12px 10px;background:#f7f9fd;border:1px solid #e3eaf5;'
@@ -232,6 +237,21 @@ def _timeline(events: list[Event]) -> tuple[str, int]:
     return "".join(blocks), len(tokens), peak_index, peak
 
 
+def _has_done(events: list[Event], begin: Event) -> bool:
+    """某次 begin 之后有没有同 call_id 的 done。没闭合的窗口要特别标出来。"""
+    call_id = str(begin.data.get("call_id") or "")
+    seen_begin = False
+    for event in events:
+        if event is begin:
+            seen_begin = True
+            continue
+        if not seen_begin or event.kind != EFFECT:
+            continue
+        if str(event.data.get("call_id") or "") == call_id and event.data.get("phase") == "done":
+            return True
+    return False
+
+
 def render_html(path: Path, title: str | None = None) -> str:
     """Render one session log to a complete, self-contained HTML document."""
     events = read_events(path)
@@ -277,6 +297,20 @@ def render_html(path: Path, title: str | None = None) -> str:
         if event.kind == LOOP_END
     ]
 
+    effects = [
+        "调用 "
+        + _esc(str(event.data.get("name") or event.data.get("call_id") or "?"))
+        + " · "
+        + ("**未闭合**（可能已经打出去，未重跑）" if event.data.get("phase") == "begin" and not _has_done(events, event) else "已闭合，结果可回放")
+        for event in events
+        if event.kind == EFFECT and event.data.get("phase") == "begin"
+    ]
+    replayed = [
+        f"{_esc(event.data.get('name'))}：内容来自账本回放，没有再次执行"
+        for event in events
+        if event.kind == TOOL_RESULT and event.data.get("replayed")
+    ]
+
     expensive = (
         f"第 {peak_index} 步，{peak_tokens:,} token" if peak_index else "没有记录到用量"
     )
@@ -300,12 +334,14 @@ def render_html(path: Path, title: str | None = None) -> str:
 {_event_list("重试", retries, "#b45309")}
 {_event_list("错误", errors, "#b91c1c")}
 {_event_list("完成门自检", checks, "#0f766e")}
+{_event_list("外部副作用账本", effects + replayed, "#0e7490")}
 {_event_list("每轮结束", stops, "#475569")}
 {_tool_table(report.tool_calls)}
 <div style="margin-top:26px;padding-top:14px;border-top:1px solid #e3eaf5;font-size:12px;color:#7a869c;line-height:1.8;">
 日志：{_esc(path)}<br>
 生成于 {time.strftime("%Y-%m-%d %H:%M:%S")} · 由 ppcat agent 生成，没有安装任何第三方库<br>
 这个页面不显示模型收到的完整 prompt（那是整段历史，太长）；它显示的是每一步的用量、
-每次工具调用的耗时与返回。要完整原文，用 <code>ppcat replay {_esc(path.name)}</code>。
+每次工具调用的耗时与返回。外部副作用账本若显示「未闭合」，表示那一刻进程死在了
+「可能已经打出去」的窗口里——没有重跑，需要人去看外部到底发生了什么。要完整原文，用 <code>ppcat replay {_esc(path.name)}</code>。
 </div>
 </div></body></html>"""

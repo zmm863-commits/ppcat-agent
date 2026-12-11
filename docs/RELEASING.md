@@ -28,8 +28,8 @@ printf '%s' 'pypi-xxxx' > ~/.pypi-token && chmod 600 ~/.pypi-token
 ## 构建
 
 ```bash
-python3 scripts/build_wheel.py     # dist/ppcat_agent-0.2.0-py3-none-any.whl
-python3 scripts/build_sdist.py     # dist/ppcat_agent-0.2.0.tar.gz
+python3 scripts/build_wheel.py     # dist/ppcat_agent-<版本>-py3-none-any.whl
+python3 scripts/build_sdist.py     # dist/ppcat_agent-<版本>.tar.gz
 twine check dist/*                 # 必须两项都 PASSED
 ```
 
@@ -41,11 +41,11 @@ twine check dist/*                 # 必须两项都 PASSED
 HTTPS_PROXY=http://127.0.0.1:7890 \
 TWINE_USERNAME=__token__ \
 TWINE_PASSWORD=$(cat ~/.pypi-token) \
-twine upload dist/ppcat_agent-0.2.0-py3-none-any.whl dist/ppcat_agent-0.2.0.tar.gz
+twine upload dist/ppcat_agent-<版本>-py3-none-any.whl dist/ppcat_agent-<版本>.tar.gz
 ```
 
-（`HTTPS_PROXY` 是本机网络需要；换台机器可以去掉。上面的 `0.2.0` 是历史产物，
-发布前按 galley 里的版本号重新构建。）
+（`HTTPS_PROXY` 是本机网络需要；换台机器可以去掉。`<版本>` 一律从
+`pyproject.toml` 的 `version` 取，不要手抄——手抄过一次，dist/ 里就躺了四个版本的旧产物。）
 
 ## 打标签
 

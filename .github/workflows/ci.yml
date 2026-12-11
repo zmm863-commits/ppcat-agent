@@ -78,3 +78,34 @@ jobs:
         run: |
           python3 scripts/check_schema.py
           python3 scripts/freeze_fixtures.py --check
+
+  package:
+    name: 打包与干净安装
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # A release that cannot be built on CI is not a release. This job exists
+      # because dist/ once sat on a four-versions-old wheel while the project
+      # said "ready to publish".
+      - name: 构建 wheel 与 sdist
+        run: |
+          python3 scripts/build_wheel.py
+          python3 scripts/build_sdist.py
+          ls -l dist/
+      - name: 元数据校验
+        run: |
+          python3 -m pip install --quiet --upgrade twine
+          twine check dist/*
+      - name: 干净 venv 安装并跑起来
+        run: |
+          python3 -m venv /tmp/fresh
+          /tmp/fresh/bin/pip install --quiet dist/*.whl
+          /tmp/fresh/bin/ppcat --version
+          cd /tmp && /tmp/fresh/bin/ppcat run "看看工作区" --provider demo --workspace /tmp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*

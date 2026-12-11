@@ -61,4 +61,7 @@ def register(ctx):
             "required": ["title", "body"],
         },
         fn=save_note,
+        # 同名会追加成 title-2.md、title-3.md —— 对速记是对的，对重跑不安全，
+        # 所以是 external：崩溃续跑时不会默默给你多存一份。
+        effect="external",
     )

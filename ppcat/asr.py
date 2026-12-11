@@ -122,24 +122,29 @@ class CommandASR:
     command: str
     timeout_s: float = 120.0
     name: str = "command"
+    # 上一次为什么没听清。TTS 早就有 why_not()，ASR 没有——于是断网之后
+    # 设备永久「耳聋」，日志里一个字都没有。
+    last_error: str = ""
 
     def transcribe(self, wav: Path) -> str:
-        if not self.command or not wav.is_file():
+        if not self.command:
+            self.last_error = "没有配置识别命令"
             return ""
+        if not wav.is_file():
+            self.last_error = f"录音文件不存在：{wav}"
+            return ""
+        from .plat import run_bounded
+
         command = self.command.replace("{wav}", str(wav))
-        try:
-            done = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout_s,
-            )
-        except (OSError, subprocess.SubprocessError):
+        code, out, err, timed_out = run_bounded(command, timeout=self.timeout_s)
+        if timed_out:
+            self.last_error = f"识别命令超时（{self.timeout_s}s），已杀整组"
             return ""
-        lines = [line.strip() for line in (done.stdout or "").splitlines() if line.strip()]
+        if code != 0:
+            self.last_error = f"识别命令退出 {code}：{(err or out).strip()[:120]}"
+            return ""
+        self.last_error = ""
+        lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
         return lines[-1] if lines else ""
 
 

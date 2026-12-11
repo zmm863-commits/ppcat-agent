@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +100,12 @@ def save(path: Path, changes: dict[str, Any]) -> dict[str, Any]:
             current[key] = clamp(key, value)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # 原子写：脸的 HTTP 服务是多线程的，两个 POST 同时改音高时，
+        # 直接 write_text 会让读者读到半截 JSON（然后静默回默认值）。
+        text = json.dumps(current, ensure_ascii=False, indent=2) + "\n"
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
     except OSError:
         pass
     return current

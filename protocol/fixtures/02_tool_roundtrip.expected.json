@@ -41,5 +41,6 @@
     "seq": 6
   },
   "compactions": [],
+  "effects": [],
   "events": 6
 }

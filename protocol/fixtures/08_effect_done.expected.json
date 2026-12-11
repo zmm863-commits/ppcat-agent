@@ -1,0 +1,59 @@
+{
+  "protocol": "agentlog/1",
+  "system": "you are a helper",
+  "messages": [
+    {
+      "role": "system",
+      "content": "you are a helper"
+    },
+    {
+      "role": "user",
+      "content": "把报告发出去"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "c1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"curl -X POST https://example.invalid/send\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "sent"
+    }
+  ],
+  "pending": [],
+  "terminal": {
+    "reason": "stop",
+    "steps": 1,
+    "seq": 7
+  },
+  "compactions": [],
+  "effects": [
+    {
+      "seq": 4,
+      "call_id": "c1",
+      "name": "bash",
+      "phase": "begin",
+      "attempt": 1,
+      "has_result": false
+    },
+    {
+      "seq": 5,
+      "call_id": "c1",
+      "name": "bash",
+      "phase": "done",
+      "attempt": 1,
+      "has_result": true
+    }
+  ],
+  "events": 7
+}

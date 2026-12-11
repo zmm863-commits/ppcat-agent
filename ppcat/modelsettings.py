@@ -116,6 +116,7 @@ class ModelSettings:
             api_key=self.resolve_key() or None,
             api_key_env=self.api_key_env or "OPENAI_API_KEY",
             max_tokens=self.max_tokens,
+            include_usage=True,
         )
 
     def validate(self) -> str:

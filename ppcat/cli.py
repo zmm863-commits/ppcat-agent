@@ -641,6 +641,7 @@ def _base_provider(args: argparse.Namespace) -> Provider:
             base_url=args.base_url,
             api_key_env=args.api_key_env,
             max_tokens=args.max_tokens,
+            include_usage=True,
         )
     if args.provider == "mock":
         return MockProvider([Turn(text="（mock 模式：没有脚本，直接回答）")])

@@ -294,6 +294,11 @@ class Agent:
         self.price_in = DEFAULT_PRICE_IN if price_in is None else float(price_in)
         self.price_out = DEFAULT_PRICE_OUT if price_out is None else float(price_out)
         self.cost_usd = 0.0
+        # How many steps had to fall back to the local estimate because the
+        # provider did not report usage. A cost number whose provenance is
+        # unknown is worse than no number: it looks authoritative.
+        self.estimated_steps = 0
+        self.reported_steps = 0
         ensure_tool_loader(self.tools)
 
     # -- main entry ---------------------------------------------------------
@@ -338,6 +343,11 @@ class Agent:
                     "steps": steps_done,
                     "prompt_tokens": spent_in,
                     "completion_tokens": spent_out,
+                    "cost_usd": round(self.cost_usd, 6),
+                    "usage_source": (
+                        "estimated" if self.estimated_steps and not self.reported_steps
+                        else "mixed" if self.estimated_steps else "provider"
+                    ),
                     "error": f"{type(exc).__name__}: {exc}"[:400],
                 },
                 durable=True,
@@ -397,12 +407,17 @@ class Agent:
             # One pair of numbers, used for BOTH the token total and the cost.
             # Computing cost from `done.usage` while the total falls back to an
             # estimate is how a session ends up claiming 2,753 tokens and $0.0000.
+            reported = done.usage.prompt_tokens is not None
             step_prompt = done.usage.prompt_tokens or estimate_tokens(
                 messages, self.tools.schema()
             )
             step_completion = done.usage.completion_tokens or estimate_tokens(
                 [{"role": "assistant", "content": text}]
             )
+            if reported:
+                self.reported_steps += 1
+            else:
+                self.estimated_steps += 1
             prompt_tokens += step_prompt
             completion_tokens += step_completion
             if text:
@@ -828,6 +843,14 @@ class Agent:
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "cost_usd": round(self.cost_usd, 6),
+                # "estimated" means: the dollars are the local estimate, not the
+                # provider's own count. Anyone quoting this number needs to know.
+                "usage_source": (
+                    "estimated" if self.estimated_steps and not self.reported_steps
+                    else "mixed" if self.estimated_steps else "provider"
+                ),
+                "estimated_steps": self.estimated_steps,
+                "reported_steps": self.reported_steps,
             },
             durable=True,
         )

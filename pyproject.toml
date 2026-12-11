@@ -15,14 +15,28 @@ requires-python = ">=3.9"
 license = { text = "MIT" }
 keywords = ["agent", "llm", "harness", "log", "replay"]
 classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
   "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
-  "License :: OSI Approved :: MIT License",
-  "Environment :: Console",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Application Frameworks",
+  "Topic :: Software Development :: User Interfaces",
+  "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/zmm863-commits/ppcat-agent"
+Repository = "https://github.com/zmm863-commits/ppcat-agent"
+Issues = "https://github.com/zmm863-commits/ppcat-agent/issues"
+Changelog = "https://github.com/zmm863-commits/ppcat-agent/blob/main/protocol/CHANGELOG.md"
+Documentation = "https://github.com/zmm863-commits/ppcat-agent/blob/main/README.md"
 
 [project.scripts]
 ppcat = "ppcat.cli:main"

@@ -2,9 +2,9 @@
 name = "color-studio"
 version = "0.1.0"
 description = "色板工坊：取色、配色、WCAG 对比度检查，一键导出 CSS / Tailwind。侧栏有可视面板。"
-author = "zmm8883-prog"
+author = "zmm863-commits"
 entry = "plugin.py"
 min_ppcat = "0.2.0"
 ui = "panel.html"
-homepage = "https://github.com/zmm8883-prog/ppcat-agent/tree/main/examples/plugins/color-studio"
+homepage = "https://github.com/zmm863-commits/ppcat-agent/tree/main/examples/plugins/color-studio"
 permissions = []

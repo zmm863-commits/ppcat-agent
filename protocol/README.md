@@ -10,15 +10,16 @@
 Apache-2.0，与内核的 MIT 分开。实现者不需要用这个产品，也不需要 clone 这个仓库——
 照规范写，用 `conformance.py` 验证即可。
 
-- 版本：**v1**（冻结，`VERSION` = 1.0.0）
+- 版本：**v1.1.0**（`VERSION` 文件即真相；1.1.0 加了 `effect`，见第 1 节）
 - 一致性测试：`conformance.py`
 - 参考实现：`reference/agentlog_ref.py`（Python，零依赖，只按本规范写的）
 - 其他实现：`implementations/node/`
 
 ```bash
-git clone <this repo> && cd agentlog
-python3 conformance.py                              # 自检
-python3 conformance.py --cmd "node implementations/node/replay.js"
+git clone https://github.com/zmm863-commits/ppcat-agent.git
+cd ppcat-agent/protocol
+python3 conformance.py                                     # 参考实现自检
+python3 conformance.py --cmd "node implementations/node/replay.js"   # 另一个实现
 ```
 
 **这个仓库不依赖任何别的项目。** 有 Python 3.9+ 就能跑，不需要 pip install。
@@ -34,14 +35,39 @@ python3 conformance.py --cmd "node implementations/node/replay.js"
 | `session.start` | 会话创建，第一条 | `system`（系统提示词）、`model` |
 | `user.message` | 用户发话，或引擎注入（`origin` 非 `user`） | `text`、`origin` |
 | `assistant.message` | 模型的一次完整输出 | `text`、`tool_calls[]`（`{id,name,arguments}`） |
-| `tool.result` | 工具执行完 | `call_id`、`name`、`content`、`is_error` |
-| `loop.end` | 循环终止 | `reason`、`steps`、`prompt_tokens`、`completion_tokens` |
+| `tool.result` | 工具执行完 | `call_id`、`name`、`content`、`is_error`；可选 `replayed`、`effect_unknown` |
+| `effect` | 外部副作用的两阶段窗口（1.1.0） | `call_id`、`name`、`phase`（`begin`/`done`）、`attempt`；`done` 还带 `result` |
+| `loop.end` | 循环终止 | `reason`、`steps`、`prompt_tokens`、`completion_tokens`；可选 `cost_usd` |
 | `compaction` | 上下文压缩发生 | `covered_prefix`、`summary_message` |
 | `retry` | 一次可重试失败 | `attempt`、`delay_s`、`message` |
 | `check.result` | 完成门跑了一次 | `passed`、`exit_code`、`output` |
+| `error` | 会话级错误（未走到 `loop.end` 的失败） | `message` 等 |
 
 **落盘顺序即真相**：必须先把意图（`assistant.message` 及其 `tool_calls`）写进去，
 再执行工具，再把结果写成 `tool.result`。反过来会导致崩溃后重放未知。
+
+### `effect`：已经打出去的东西不许再打一次（1.1.0）
+
+`tool.result` 只说明「结果有没有回来」，不说明「事情有没有发生」。对一个把请求
+发到外面去的工具（发消息、下单、部署），这两件事必须分开：
+
+| 账本里有什么 | 含义 | 续跑时怎么办 |
+|---|---|---|
+| 没有 `effect` 事件 | 从未开始 | 可以执行 |
+| 只有 `begin` | **可能已经发生** | **不重跑**，把未知状态如实报告 |
+| `begin` + `done` | 已发生，且知道结果 | 回放 `result`，不碰外部世界 |
+
+规则：
+
+- `begin` 必须在工具执行**之前**落盘（和 `assistant.message` 一样，先写意图）。
+- `done` 在返回后写，`result` 里放这次调用的 `{call_id,name,content,is_error}`。
+- **只有 `begin` 的窗口不许补写成 `done`**：那会把「外面到底发生了什么」这个疑问
+  永久划掉，之后连人工重试都无从判断。
+- 读操作和幂等写操作不需要这个窗口，它们不写 `effect`。
+- 重跑一个未知窗口是**显式决定**（带 `attempt: 2` 的第二个 `begin`），不是默认行为。
+
+`tool.result` 上的两个可选字段用来把这件事告诉读者：`replayed`（内容来自 `done`，
+没有再次执行）、`effect_unknown`（窗口未闭合，没有执行）。
 
 ---
 
@@ -145,7 +171,7 @@ from ppcat.protocol import describe
 describe("session.jsonl")
 ```
 
-**语言无关性是被证明过的，不是声明的。** 仓库里有一份 80 行的 Node 实现，
+**语言无关性是被证明过的，不是声明的。** 仓库里有一份约 60 行的 Node 实现，
 与 Python 内核零共享代码，跑同一套 fixture 全部通过。它写出来的过程还暴露了
 规范漏掉的一条（`arguments` 的序列化），那条已经补进第 2 节。
 
@@ -158,10 +184,12 @@ describe("session.jsonl")
 
 | 实现 | 语言 | 位置 | 状态 |
 |---|---|---|---|
-| agentlog_ref | Python | `reference/` | 参考实现，6/6 |
-| replay.js | Node | `implementations/node/` | 独立实现，6/6 |
+| agentlog_ref | Python | `reference/` | 参考实现，8/8 |
+| replay.js | Node | `implementations/node/` | 独立实现，8/8 |
 
-`ppcat` 是内核产品，它实现的也是这份协议，但它不在本仓库里。
+`ppcat`（`ppcat-agent`）是内核产品，它实现的也是这份协议；它住在同一个仓库的
+根目录，但规范本身不依赖它：`python3 -m ppcat.protocol replay <log>` 也可以作为
+被测实现跑同一套 fixture。
 
 想加一行？开 PR。**实现不需要授权，也不需要你是这个项目的用户。**
 

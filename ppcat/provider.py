@@ -235,7 +235,10 @@ class OpenAICompatProvider:
         api_key_env: str = "OPENAI_API_KEY",
         timeout_s: float = 120.0,
         temperature: float | None = None,
-        include_usage: bool = False,
+        # Ask for a usage block by default. Without it the harness records token
+        # COUNT estimates, and every cost number derived from them is a guess --
+        # a --max-cost cap measured in guessed dollars is not a cap.
+        include_usage: bool = True,
         max_tokens: int | None = None,
     ):
         self.model = model
@@ -243,9 +246,12 @@ class OpenAICompatProvider:
         self.api_key = api_key or os.environ.get(api_key_env) or ""
         self.timeout_s = timeout_s
         self.temperature = temperature
-        # Ask for a usage block on the final chunk. Needed to calibrate the
-        # local token estimator against the provider's own count.
+        # Needed to calibrate the local token estimator against the provider's
+        # own count -- and to make cost accounting real instead of estimated.
         self.include_usage = include_usage
+        # Set when a server rejects `stream_options`. Remembered so the second
+        # turn does not pay for the same failed request again.
+        self.usage_unsupported = False
         self.max_tokens = max_tokens
 
     def _payload(
@@ -285,7 +291,37 @@ class OpenAICompatProvider:
             response = urllib.request.urlopen(request, timeout=self.timeout_s)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:800]
-            raise ProviderError(f"HTTP {exc.code} from {self.base_url}: {detail}") from exc
+            # Some compatible servers do not implement `stream_options` and
+            # answer 400 rather than ignoring it. Usage accounting is worth one
+            # retry, not a failed turn: drop the option, remember the decision,
+            # and let the loop fall back to estimates for this provider.
+            if (
+                self.include_usage
+                and exc.code == 400
+                and "stream_options" in detail.lower()
+            ):
+                self.include_usage = False
+                self.usage_unsupported = True
+                body = json.dumps(self._payload(messages, tools)).encode("utf-8")
+                request = urllib.request.Request(
+                    f"{self.base_url}/chat/completions",
+                    data=body,
+                    method="POST",
+                    headers=request.headers,
+                )
+                try:
+                    response = urllib.request.urlopen(request, timeout=self.timeout_s)
+                except urllib.error.HTTPError as second:
+                    detail = second.read().decode("utf-8", "replace")[:800]
+                    raise ProviderError(
+                        f"HTTP {second.code} from {self.base_url}: {detail}"
+                    ) from second
+                except urllib.error.URLError as second:
+                    raise ProviderError(
+                        f"cannot reach {self.base_url}: {second.reason}"
+                    ) from second
+            else:
+                raise ProviderError(f"HTTP {exc.code} from {self.base_url}: {detail}") from exc
         except urllib.error.URLError as exc:
             raise ProviderError(f"cannot reach {self.base_url}: {exc.reason}") from exc
 

@@ -141,6 +141,62 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+def run_bounded(
+    command: str,
+    timeout: float = 20.0,
+    stdin_text: str | None = None,
+    cwd: Path | str | None = None,
+) -> tuple[int, str, str, bool]:
+    """Run one command with a hard timeout that kills the whole process group.
+
+    `subprocess.run(..., timeout=...)` kills the direct child only. When the
+    command is a shell script that started its own children (a recorder, a
+    player, a `which` pipeline), the grandchildren keep the pipe open and the
+    timeout frees nothing -- the "timed out" process is still burning CPU.
+    Device code (camera / recorder / player) hit exactly that.
+
+    Returns (returncode, stdout, stderr, timed_out). 127 means "could not
+    start", which the caller reports instead of crashing: a missing hardware
+    command is a fact about the machine, not an exception.
+    """
+    options: dict = {}
+    if WINDOWS:
+        options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        argv: Any = command
+        options["shell"] = True
+    else:
+        argv = shell_argv(command)
+        options["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=None if cwd is None else str(cwd),
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **options,
+        )
+    except (OSError, ValueError) as exc:
+        return 127, "", f"{type(exc).__name__}: {exc}", False
+
+    timed_out = False
+    try:
+        out, err = proc.communicate(stdin_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            out, err = "", ""
+    code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 124)
+    return code, out or "", err or "", timed_out
+
+
 def run_shell(command: str, cwd: Path, timeout: float = 60.0) -> str:
     """Execute a shell command and normalise the output for the model.
 

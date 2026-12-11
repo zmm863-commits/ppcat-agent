@@ -10,7 +10,7 @@
 
 ## 它现在是什么
 
-内核四文件（事件/日志/循环/预算）**1,734 行**，整个包 9,500 行左右，**只用 Python 标准库**，Python 3.9 起。
+内核四文件（事件/日志/循环/预算）**1,757 行**，整个包 **12,536 行**（`find ppcat -name '*.py' | xargs wc -l` 可复现），**只用 Python 标准库**，Python 3.9 起。
 
 | 已经有 | 还没有（等你来加） |
 |---|---|
@@ -28,7 +28,9 @@
 
 它不做全能助手。它做的是一件事：**让你有一个读得完、改得动、改完能传回来的底座。**
 
-能跑在：Linux、macOS、Windows、树莓派、Android（Termux）、任何装了 Python 3.9+ 的机器。
+能跑在：Linux、Windows、Android（Termux）——**这三条有证据**：Linux/Windows 在 CI 里跑
+（两个 Python 版本 + Windows 的锁实现），Termux 有真机记录。macOS 与树莓派**目前没有
+验证证据**，理论上应该能跑（纯标准库），但别把它当承诺：见 [docs/portability.md](docs/portability.md)。
 
 ---
 
@@ -51,7 +53,8 @@ ppcat replay <会话文件>        # 逐条看它每一步做了什么
 工具调用**先写进日志再执行**。断电之后，它知道哪个调用声明了但没结果，只重跑那一个，不重跑整轮。
 
 重跑一个读操作是免费的，重跑一个写操作是无害的，**重跑一个已经打出去的动作是二次下单**。
-所以工具分三档（`none` 只读 / `idempotent` 同参数同结果 / `external` 出了这个进程），
+所以工具分三档（`none` 只读 / `idempotent` 同参数同结果 / `external` **重跑不安全**——
+既包括真的打出去了，也包括本地追加式写入这种「跑两次会多一份」的情况），
 `external` 的调用会开一个两阶段的账本窗口：
 
 | 账本里有什么 | 续跑时怎么办 |
@@ -243,7 +246,7 @@ ppcat web                          # 浏览器里用，默认 8791
 
 ### 终端
 
-![终端](docs/screenshot-cli.png)
+![终端](https://raw.githubusercontent.com/zmm863-commits/ppcat-agent/main/docs/screenshot-cli.png)
 
 ```bash
 ppcat doctor                          # 这台机器能跑什么
@@ -259,7 +262,7 @@ ppcat web
 
 然后打开 **<http://127.0.0.1:8791>** 就能用（默认端口 8791，改端口加 `--port`）。
 
-![Web 界面](docs/screenshot-web.png)
+![Web 界面](https://raw.githubusercontent.com/zmm863-commits/ppcat-agent/main/docs/screenshot-web.png)
 
 界面上有什么：
 
@@ -432,7 +435,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：362 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：387 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -489,7 +492,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          362 个测试
+tests/          387 个测试
 bench/          性能基准
 ```
 

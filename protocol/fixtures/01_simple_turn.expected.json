@@ -22,5 +22,6 @@
     "seq": 4
   },
   "compactions": [],
+  "effects": [],
   "events": 4
 }

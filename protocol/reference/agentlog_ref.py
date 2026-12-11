@@ -29,10 +29,15 @@ KNOWN_KINDS = {
     "user.message",
     "assistant.message",
     "tool.result",
+    # 1.1.0: the two-phase window around a tool call whose effect leaves the
+    # process. Readers that predate it skip it (spec section 6), which is why
+    # adding a kind is compatible and changing an existing one would not be.
+    "effect",
     "loop.end",
     "compaction",
     "retry",
     "check.result",
+    "error",
 }
 
 
@@ -159,6 +164,7 @@ def describe(path):
 
     terminal = None
     compactions = []
+    effects = []
     for event in events:
         if event["kind"] == "loop.end":
             terminal = {
@@ -166,6 +172,18 @@ def describe(path):
                 "steps": event.get("data", {}).get("steps"),
                 "seq": event["seq"],
             }
+        elif event["kind"] == "effect":
+            data = event.get("data", {})
+            effects.append(
+                {
+                    "seq": event["seq"],
+                    "call_id": data.get("call_id"),
+                    "name": data.get("name"),
+                    "phase": data.get("phase"),
+                    "attempt": data.get("attempt", 1),
+                    "has_result": bool(data.get("result")),
+                }
+            )
         elif event["kind"] == "compaction":
             data = event.get("data", {})
             compactions.append(
@@ -189,6 +207,7 @@ def describe(path):
         "pending": pending_calls(events),
         "terminal": terminal,
         "compactions": compactions,
+        "effects": effects,
         "events": len(events),
     }
 

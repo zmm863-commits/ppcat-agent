@@ -37,8 +37,15 @@ DEFAULT_TIMEOUT_S = 30.0
 #
 #   none        pure read -- re-running is always safe
 #   idempotent  same arguments produce the same state -- safe to re-run
-#   external    the effect escapes this process; a replay must come from the
-#               ledger, and an unclosed window must NOT be re-run silently
+#   external    re-running is NOT safe: either the effect already left this
+#               process (a POST, a deploy), or the write is local but not
+#               idempotent (an append-style note that becomes note-2.md the
+#               second time). A replay must come from the ledger, and an
+#               unclosed window must never be re-run silently.
+#
+# The third class is named `external` for the common case, but the rule it
+# encodes is "I cannot promise a second run is harmless" -- which is what the
+# resume path actually needs to know.
 EFFECT_NONE = "none"
 EFFECT_IDEMPOTENT = "idempotent"
 EFFECT_EXTERNAL = "external"

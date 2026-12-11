@@ -280,23 +280,18 @@ def changed(previous: bytes | None, current: bytes, threshold: float) -> bool:
 
 
 def _run(cmd: str, timeout: float = 20.0, stdin_text: str | None = None) -> tuple[int, str]:
-    """Run one hardware command. Missing commands are a report, not a crash."""
-    try:
-        done = subprocess.run(
-            cmd,
-            shell=True,
-            capture_output=True,
-            # Windows 的 text=True 用 cp1252，写中文 stdin 直接 UnicodeEncodeError。
-            # 这个项目全程 UTF-8，显式指定编码，读不出来的字节替换掉而不是崩。
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            input=stdin_text,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return 127, f"{type(exc).__name__}: {exc}"
-    return done.returncode, (done.stdout or "") + (done.stderr or "")
+    """Run one hardware command. Missing commands are a report, not a crash.
+
+    Goes through `plat.run_bounded` so a timeout kills the whole process group:
+    a recorder or player that spawned its own children used to survive the
+    timeout and keep consuming the device's CPU.
+    """
+    from .plat import run_bounded
+
+    code, out, err, timed_out = run_bounded(cmd, timeout=timeout, stdin_text=stdin_text)
+    if timed_out:
+        return 124, (out + err) or f"超时（{timeout}s），已杀掉整组进程"
+    return code, (out or "") + (err or "")
 
 
 def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -334,16 +329,48 @@ def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 SIMULATED_ROOMS = ((198, 46, 46), (46, 72, 198))
 
 
+# After this many consecutive real-camera failures, stop triggering the model
+# on synthetic frames. The synthetic rooms alternate colours, so `changed()` is
+# always true: a robot with a dead camera would otherwise call the model every
+# cooldown forever, paying for pictures of nothing.
+BLIND_AFTER = 3
+
+
 class Camera:
-    """Capture one frame, or a synthetic one when no camera is configured."""
+    """Capture one frame, or a synthetic one when no camera is configured.
+
+    `failures` counts consecutive real-camera failures; `blind` means the
+    camera is not producing anything and the loop should stop treating
+    synthetic frames as events.
+    """
 
     def __init__(self, config: DeviceConfig):
         self.config = config
         self.config.frames_dir.mkdir(parents=True, exist_ok=True)
         self.count = 0
+        self.failures = 0
+
+    @property
+    def blind(self) -> bool:
+        return self.failures >= BLIND_AFTER
+
+    def _prune(self, keep: int = 200) -> None:
+        """只留最近若干帧。640x480 的 JPEG 约 50KB，7x24 跑几天能把 SD 卡写满。"""
+        if self.count % 50:
+            return
+        frames = sorted(
+            self.config.frames_dir.glob("frame-*"),
+            key=lambda path: path.stat().st_mtime if path.exists() else 0,
+        )
+        for path in frames[:-keep]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     def capture(self) -> Frame:
         self.count += 1
+        self._prune()
         # The simulated frames are PNGs (hand-written encoder); a real camera
         # decides its own format, and JPEG is what they all default to.
         suffix = ".jpg" if self.config.camera_cmd else ".png"
@@ -354,10 +381,13 @@ class Camera:
         code, output = _run(command.replace("{out}", str(target)))
         if code != 0 or not target.is_file():
             # A camera that fails must not stop the robot: fall back to a
-            # synthetic frame and let the log say what happened.
+            # synthetic frame and let the log say what happened. But count it:
+            # a camera that has been dead for a while is not an event source.
+            self.failures += 1
             frame = self._simulate(target)
             frame.simulated = True
             return frame
+        self.failures = 0
         return self._describe(target)
 
     def _simulate(self, target: Path) -> Frame:
@@ -513,6 +543,11 @@ class DeviceStats:
     understood: int = 0
     typed: int = 0
     errors: int = 0
+    # 相机连续失败后进入只听模式的帧数。非 0 说明这台机器的摄像头出了问题。
+    blind_frames: int = 0
+    # 最慢的一轮用了多少秒。`ppcat device` 一直在打印它，但字段不存在，
+    # getattr 兜底成 0，于是那半句永远不显示——一个永远不会出现的诊断。
+    slowest: float = 0.0
 
 
 def _nap(config: "DeviceConfig", seconds: float, face_state: Any) -> bool:
@@ -710,7 +745,9 @@ def run_device(
                     express(mood_of(said[-1]) or "talk", said[-1])
                 else:
                     express("quiet")
-                say(f"[device]    这一轮 {config.clock() - started:.1f}s")
+                took = config.clock() - started
+                stats.slowest = max(stats.slowest, took)
+                say(f"[device]    这一轮 {took:.1f}s")
             if config.turns and stats.triggers + stats.typed >= config.turns:
                 say(f"\n[device] 完成 {stats.triggers + stats.typed} 轮，退出")
                 return stats
@@ -720,6 +757,26 @@ def run_device(
         stats.frames += 1
         if face_state is not None:
             face_state.see(frame.path)
+
+        if camera.blind:
+            # 相机连续失败：合成帧永远"有变化"，再触发就是拿钱买空气。
+            # 只报一次，然后退避——等相机回来（failures 归零）自动恢复。
+            stats.blind_frames += 1
+            if stats.blind_frames == 1:
+                say(
+                    f"[device] 相机连续 {camera.failures} 次没出图，进入只听模式"
+                    f"（不再为模拟帧调用模型）"
+                )
+                notify(config, "相机没反应", "已进入只听模式，检查摄像头或权限")
+                express("notice", "看不见了")
+            # 出口要放在这个分支里：下面的 turns/max_frames 检查在循环末尾，
+            # 而这里 `continue` 跳过了它——少了这两行，瞎了的设备会永远转下去。
+            if config.max_frames and stats.frames >= config.max_frames:
+                say(f"[device] 看满 {stats.frames} 帧（相机没出图），退出")
+                return stats
+            pause = min(config.interval * (2 ** min(stats.blind_frames - 1, 5)), 60.0)
+            config.sleep(pause)
+            continue
         try:
             current = frame.path.read_bytes()
         except OSError:
@@ -792,6 +849,11 @@ def run_device(
                     express("talk", said[-1])
                 else:
                     express("quiet")
+                # 慢在哪：设备上最常见的是 ASR/TTS 起的子进程。这条路径
+                # （画面触发）才是主力，typed 只是少数情况。
+                took = config.clock() - now
+                stats.slowest = max(stats.slowest, took)
+                say(f"[device]    这一轮 {took:.1f}s")
             else:
                 say("\n[device] 有变化，但还在冷却期")
                 face("(－_－)", "冷却中")

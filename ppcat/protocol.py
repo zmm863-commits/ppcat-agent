@@ -38,6 +38,7 @@ def describe(path: str | Path) -> dict[str, Any]:
 
     terminal: dict[str, Any] | None = None
     compactions: list[dict[str, Any]] = []
+    effects: list[dict[str, Any]] = []
     for event in events:
         if event.kind == "loop.end":
             terminal = {
@@ -45,6 +46,17 @@ def describe(path: str | Path) -> dict[str, Any]:
                 "steps": event.data.get("steps"),
                 "seq": event.seq,
             }
+        elif event.kind == "effect":
+            effects.append(
+                {
+                    "seq": event.seq,
+                    "call_id": event.data.get("call_id"),
+                    "name": event.data.get("name"),
+                    "phase": event.data.get("phase"),
+                    "attempt": event.data.get("attempt", 1),
+                    "has_result": bool(event.data.get("result")),
+                }
+            )
         elif event.kind == "compaction":
             compactions.append({
                 "seq": event.seq,
@@ -59,6 +71,7 @@ def describe(path: str | Path) -> dict[str, Any]:
         "pending": log.pending_tool_calls(),
         "terminal": terminal,
         "compactions": compactions,
+        "effects": effects,
         "events": len(events),
     }
 

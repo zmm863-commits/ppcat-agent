@@ -16,6 +16,11 @@
 - `tool.result` 新增两个**可选**字段：`replayed`（内容来自账本回放，未重新执行）、
   `effect_unknown`（窗口未闭合，未重新执行）。旧读者忽略它们即可。
 - `loop.end` 新增可选的 `cost_usd`（按步 usage 估算的单轮成本）。
+- 一致性套件新增两个 fixture：`07_effect_begin_only`（窗口未闭合——待续跑调用仍为
+  pending，`effects` 里只有 `begin`）与 `08_effect_done`（窗口已闭合，结果可回放）。
+  参考实现、Node 实现与 ppcat 内核三方跑同一套，8/8。
+- `conformance.py` 现在同时校验 fixture 是否符合 `event.schema.json`：
+  schema 是别人读规范的第一入口，允许它和 fixture 脱节等于允许规范自相矛盾。
 
 ### 兼容性
 

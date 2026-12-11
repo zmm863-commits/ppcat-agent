@@ -1,0 +1,4 @@
+{"seq":1,"ts":"2026-01-01T00:00:00+0000","kind":"session.start","data":{"system":"you are a helper","model":"test"}}
+{"seq":2,"ts":"2026-01-01T00:00:01+0000","kind":"user.message","data":{"text":"把报告发出去"}}
+{"seq":3,"ts":"2026-01-01T00:00:02+0000","kind":"assistant.message","data":{"text":"","tool_calls":[{"id":"c1","name":"bash","arguments":{"command":"curl -X POST https://example.invalid/send"}}]}}
+{"seq":4,"ts":"2026-01-01T00:00:03+0000","kind":"effect","data":{"call_id":"c1","name":"bash","phase":"begin","attempt":1}}

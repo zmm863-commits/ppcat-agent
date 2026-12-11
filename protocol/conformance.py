@@ -29,6 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
+SCHEMA = HERE / "event.schema.json"
 
 
 def reference(log_path: Path) -> dict:
@@ -120,8 +121,78 @@ def compare(expected: dict, actual: dict) -> list[str]:
     if exp_term != act_term:
         problems.append(f"terminal reason: expected {exp_term!r}, got {act_term!r}")
 
+    # `effects` is optional in the expected file: a fixture written before 1.1.0
+    # has no key, and an implementation that does not know the kind must not be
+    # failed for a field it was never asked about.
+    if "effects" in expected:
+        exp_effects = expected.get("effects") or []
+        act_effects = actual.get("effects") or []
+        if len(exp_effects) != len(act_effects):
+            problems.append(
+                f"effect count: expected {len(exp_effects)}, got {len(act_effects)}"
+            )
+        for i, (exp, act) in enumerate(zip(exp_effects, act_effects)):
+            if exp != act:
+                problems.append(
+                    f"effects[{i}] differs:\n    expected {json.dumps(exp, ensure_ascii=False)}"
+                    f"\n    got      {json.dumps(act, ensure_ascii=False)}"
+                )
+
     if expected.get("events") != actual.get("events"):
         problems.append(f"event count: expected {expected.get('events')}, got {actual.get('events')}")
+    return problems
+
+
+def check_schema() -> list[str]:
+    """Validate every fixture event against `event.schema.json`.
+
+    Deliberately not a general JSON-Schema engine: it implements what this
+    schema uses (per-kind `required`, and the one conditional rule -- `done`
+    must carry `result`). Pulling in a validator would break the "no pip
+    install" promise the protocol makes to implementers.
+    """
+    if not SCHEMA.is_file():
+        return ["event.schema.json is missing"]
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    problems: list[str] = []
+
+    for log_path in sorted(FIXTURES.glob("*.jsonl")):
+        for number, line in enumerate(log_path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                problems.append(f"{log_path.name}:{number}: not JSON ({exc})")
+                continue
+            for key in schema.get("required", []):
+                if key not in event:
+                    problems.append(f"{log_path.name}:{number}: missing {key}")
+            if not isinstance(event.get("seq"), int):
+                problems.append(f"{log_path.name}:{number}: seq is not an integer")
+            for branch in schema.get("allOf", []):
+                kind = (branch.get("if", {}).get("properties", {})
+                        .get("kind", {}).get("const"))
+                if event.get("kind") != kind:
+                    continue
+                data = event.get("data") or {}
+                spec = (branch.get("then", {}).get("properties", {})
+                        .get("data", {}))
+                for key in spec.get("required", []):
+                    if key not in data:
+                        problems.append(
+                            f"{log_path.name}:{number}: {kind} is missing data.{key}"
+                        )
+                for sub in spec.get("allOf", []):
+                    phase = (sub.get("if", {}).get("properties", {})
+                             .get("phase", {}).get("const"))
+                    if data.get("phase") == phase:
+                        for key in sub.get("then", {}).get("required", []):
+                            if key not in data:
+                                problems.append(
+                                    f"{log_path.name}:{number}: {kind} phase={phase} "
+                                    f"must carry data.{key}"
+                                )
     return problems
 
 
@@ -131,6 +202,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", default=None, help="run one fixture by name")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args(argv)
+
+    # Every fixture must also be a valid event stream. Without this the suite
+    # would happily freeze a fixture that the schema forbids -- and the schema is
+    # what an implementer reads first.
+    schema_problems = check_schema()
+    for problem in schema_problems:
+        print(f"FAIL schema: {problem}")
 
     fixtures = sorted(FIXTURES.glob("*.jsonl"))
     if args.only:
@@ -163,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
             passed += 1
             print(f"ok   {log_path.name}")
 
+    if schema_problems:
+        failed += len(schema_problems)
     print(f"\n{passed} passed, {failed} failed, {passed + failed} total")
     return 0 if failed == 0 else 1
 

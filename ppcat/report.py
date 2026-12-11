@@ -75,6 +75,10 @@ class SessionReport:
     # estimate rather than replacing it: when the two disagree, the price table
     # used at run time is not the one used here.
     reported_cost_usd: float = 0.0
+    # Where the cost number came from, per turn: "provider" | "mixed" | "estimated".
+    # `cost` above is always the token-derived estimate; this says whether the
+    # tokens themselves were real.
+    usage_sources: dict[str, int] = field(default_factory=dict)
 
     @property
     def prompt_tokens(self) -> int:
@@ -145,6 +149,7 @@ class SessionReport:
             "effect_replays": self.effect_replays,
             "effect_unknowns": self.effect_unknowns,
             "reported_cost_usd": round(self.reported_cost_usd, 6),
+            "usage_sources": self.usage_sources,
         }
 
 
@@ -199,6 +204,8 @@ def analyze(path: Path | str) -> SessionReport:
         elif event.kind == LOOP_END:
             report.turns += 1
             report.reported_cost_usd += float(data.get("cost_usd") or 0.0)
+            source = str(data.get("usage_source") or "estimated")
+            report.usage_sources[source] = report.usage_sources.get(source, 0) + 1
             reason = str(data.get("reason") or "?")
             report.stop_reasons[reason] = report.stop_reasons.get(reason, 0) + 1
     return report
@@ -266,6 +273,14 @@ def render(
         lines.append(
             f"  续跑：账本回放 {total_replays} 次（没重复打出去）"
             f"   窗口未闭合 {total_unknowns} 次（状态未知，未重跑）"
+        )
+    estimated_turns = sum(r.usage_sources.get("estimated", 0) for r in reports)
+    mixed_turns = sum(r.usage_sources.get("mixed", 0) for r in reports)
+    if estimated_turns or mixed_turns:
+        lines.append(
+            f"  成本来源：{estimated_turns} 轮是本地估算"
+            + (f"、{mixed_turns} 轮混合（部分步没拿到用量）" if mixed_turns else "")
+            + "；provider 不回 usage 时，上面的金额只能当量级看"
         )
     if total_prompt == 0:
         # The built-in scripted providers do not report usage. Printing
