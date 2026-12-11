@@ -34,6 +34,7 @@ from .loop import Agent, new_session, register_skill_tool
 from .provider import DemoProvider
 from .hooks import Policy, from_settings as policy_from_settings
 from .modelsettings import (
+    SECRETS_KEY,
     ModelSettings,
     looks_like_key,
     save_secret,
@@ -1046,9 +1047,9 @@ def make_handler(hub: Hub):
                     self._json(500, {"error": f"写不了配置文件：{exc}"})
                     return
 
-            if persisted.api_key:
-                import os
-                os.environ[SECRETS_KEY] = settings.api_key
+            # No env mutation here: `persisted.api_key` was cleared as soon as
+            # the key was written to the secrets file, so this branch could never
+            # run. The key is read back from `env_file` by ModelSettings.
             hub.set_model(persisted)
             if hasattr(hub, "max_steps"):
                 hub.max_steps = persisted.max_steps
@@ -1321,7 +1322,16 @@ def make_handler(hub: Hub):
                 return
             if parsed.path == "/api/approve":
                 body = self._read_json()
-                key = f"{int(body.get('ws') or 0)}::{str(body.get('id') or '')}"
+                # The browser already holds the composite key `{ws}::{session}`
+                # (it is what /api/sessions returns and what /api/turn takes).
+                # Rebuilding it from `ws` + a bare id produced "0::0::2026..."
+                # which never matched the key Approvals stored, so every
+                # "allow" click timed out and was logged as a user rejection --
+                # a decision no human made. Accept the key as given; only
+                # synthesise one for an older client that still sends a bare id.
+                key = str(body.get("id") or "")
+                if "::" not in key:
+                    key = f"{int(body.get('ws') or 0)}::{key}"
                 ok = hub.approvals.resolve(
                     str(body.get("approval") or ""), key, bool(body.get("allow"))
                 )

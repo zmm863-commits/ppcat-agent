@@ -520,7 +520,15 @@ class ToolRegistry:
 
 
 class CancelToken:
-    """Shared cancellation flag. Set from a signal handler, read by the loop."""
+    """Shared cancellation flag. Set from a signal handler, read by the loop.
+
+    Cancellation is per-turn, not per-session. A token that can only be set is a
+    token that ends the session: the web shell keeps one token per session, so a
+    single "stop" click used to make every later turn return `cancelled` before
+    the model was even called -- while the page still said the session could be
+    resumed. `reset()` is what makes "one turn was cancelled" different from
+    "this conversation is over".
+    """
 
     def __init__(self) -> None:
         self._flag = False
@@ -532,6 +540,12 @@ class CancelToken:
 
     def is_set(self) -> bool:
         return self._flag
+
+    def reset(self) -> None:
+        """Clear the flag for a new turn. Never call this to hide a real signal:
+        the loop's own Ctrl-C handler sets it again on the next interrupt."""
+        self._flag = False
+        self.reason = ""
 
 
 def _resolve_inside(root: Path, raw: str) -> Path:

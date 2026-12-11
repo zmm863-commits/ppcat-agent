@@ -754,22 +754,62 @@ class TestLoop(unittest.TestCase):
         log.close()
 
     def test_cancel_stops_at_a_boundary_and_keeps_the_log(self) -> None:
+        """Cancellation lands between steps, and the log still ends properly.
+
+        The token is set *during* the turn (as a signal or a stop click does),
+        not before it: `run()` clears the flag at the start, because a token
+        that stayed set across turns made one "stop" click ruin the whole
+        session. See `test_a_reset_token_runs_the_next_turn` for that half.
+        """
         path = _tmpdir() / "s.jsonl"
         log = new_session(path, persona="p", model="t")
         cancel = CancelToken()
-        cancel.set("test")
+
+        def stop_after_the_first_tool(kind, data):  # noqa: ARG001
+            if kind == "tool_call":
+                cancel.set("test")
+
         agent = Agent(
-            provider=MockProvider([Turn(text="should not run")]),
+            provider=MockProvider(
+                [
+                    Turn(tool_calls=[{"name": "list_dir", "arguments": {"path": "."}}]),
+                    Turn(text="should not run"),
+                ]
+            ),
+            tools=default_tools(_tmpdir()),
+            log=log,
+            cancel=cancel,
+            on_event=stop_after_the_first_tool,
+        )
+        result = agent.run("hi")
+
+        self.assertEqual(result.stop_reason, "cancelled")
+        self.assertEqual(result.steps, 1, "第一步已经做完，停在第二步的边界上")
+        kinds = [e.kind for e in log.events]
+        self.assertIn("loop.end", kinds)
+        self.assertEqual(
+            kinds.count("assistant.message"), 1,
+            "取消之后不许再发请求，所以只该有一条 assistant 消息",
+        )
+        log.close()
+
+    def test_a_reset_token_runs_the_next_turn(self) -> None:
+        """上一轮被取消，不代表这个会话结束。"""
+        path = _tmpdir() / "s.jsonl"
+        log = new_session(path, persona="p", model="t")
+        cancel = CancelToken()
+        agent = Agent(
+            provider=MockProvider([Turn(text="first"), Turn(text="second")]),
             tools=default_tools(_tmpdir()),
             log=log,
             cancel=cancel,
         )
-        result = agent.run("hi")
-        self.assertEqual(result.stop_reason, "cancelled")
-        self.assertEqual(result.steps, 0)
-        kinds = [e.kind for e in log.events]
-        self.assertIn("loop.end", kinds)
-        self.assertNotIn("assistant.message", kinds)
+        cancel.set("user")
+        first = agent.run("one")
+        self.assertEqual(first.stop_reason, "stop", "新一轮开始就该是未取消状态")
+        second = agent.run("two")
+        self.assertEqual(second.stop_reason, "stop")
+        self.assertEqual(second.text, "second")
         log.close()
 
 
@@ -1515,6 +1555,28 @@ class TestWebShell(unittest.TestCase):
         done = frames[-1]["data"]
         self.assertEqual(done["stop_reason"], "stop")
         self.assertGreaterEqual(done["tool_calls"], 1)
+
+    def test_a_cancelled_session_can_run_again(self) -> None:
+        """取消一次不能把整个会话报废。
+
+        页面上的 token 挂在会话上，而 `/api/cancel` 只置位不复位。修复前点一次
+        「停止」之后，这个会话的后续每一轮都在第一次模型调用前返回 cancelled，
+        而页面还显示「可续跑」。
+        """
+        session = json.loads(self._post("/api/sessions", {}))
+        first = self._post("/api/turn", {"id": session["id"], "message": "看看工作区"}).decode()
+        self.assertIn('"done"', first)
+
+        self._post("/api/cancel", {"id": session["id"]})
+
+        raw = self._post("/api/turn", {"id": session["id"], "message": "再来一次"}).decode()
+        frames = [json.loads(line[5:].strip()) for line in raw.splitlines() if line.startswith("data:")]
+        done = frames[-1]["data"]
+        self.assertEqual(
+            done["stop_reason"], "stop",
+            "取消过一轮之后，下一轮必须真的跑起来（这是会话复用 token 的现场）",
+        )
+        self.assertTrue(done["steps"] >= 1, "至少要走一步，而不是在开头就 cancelled")
 
     def test_two_requests_on_one_keep_alive_connection(self) -> None:
         """A handler that ignores its body must still consume it, or the next
@@ -2319,6 +2381,101 @@ class TestConfigEndpoints(unittest.TestCase):
         self.assertIn("# keep me", text)
         self.assertIn('model = "agnes-2.5-flash"', text)
         self.assertEqual(self.server.hub.model_label, "openai/agnes-2.5-flash")
+
+
+class TestSettingsSave(unittest.TestCase):
+    """设置页保存：带 key 的路径和治理列表的往返。
+
+    这两条都曾静默失败：带 key 保存直接 NameError（SECRETS_KEY 没导入），
+    deny/confirm 列表被写成字符串，重启后 config 读回时按非列表丢掉。
+    """
+
+    def setUp(self) -> None:
+        import os
+        import threading
+        from unittest import mock
+
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import serve
+
+        self.workspace = _tmpdir()
+        self.home = _tmpdir()
+        self.config_path = self.workspace / "ppcat.toml"
+        self.config_path.write_text('[agent]\nprovider = "demo"\n', encoding="utf-8")
+        self._env = mock.patch.dict(os.environ, {"PPCAT_HOME": str(self.home)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+        self.server = serve(
+            workspace=self.workspace, host="127.0.0.1", port=0,
+            settings=ModelSettings(provider="demo"),
+            config_path=self.config_path,
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _post(self, path: str, payload: dict) -> dict:
+        import urllib.request
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", **_auth(self.server)},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+
+    def test_saving_with_a_key_writes_the_secret_and_does_not_crash(self) -> None:
+        from ppcat.modelsettings import SECRETS_KEY, secrets_path
+
+        answer = self._post(
+            "/api/config",
+            {
+                "provider": "openai",
+                "model": "some-model",
+                "base_url": "https://api.example.invalid/v1",
+                "api_key": "sk-test-key-1234567890",
+            },
+        )
+        self.assertTrue(answer.get("ok"), answer)
+        secrets_file = secrets_path()
+        self.assertTrue(secrets_file.is_file(), "key 要落盘，而不是只活在内存里")
+        text = secrets_file.read_text(encoding="utf-8")
+        self.assertIn(SECRETS_KEY, text)
+        self.assertIn("sk-test-key-1234567890", text)
+        saved = self.config_path.read_text(encoding="utf-8")
+        self.assertIn('provider = "openai"', saved)
+        self.assertNotIn("sk-test-key-1234567890", saved, "key 不能写进会提交的配置文件")
+
+    def test_governance_lists_survive_a_restart(self) -> None:
+        """deny/confirm 写出去必须还是列表，否则重启后治理配置静默清空。"""
+        import re
+
+        from ppcat.config import load
+
+        answer = self._post(
+            "/api/config",
+            {
+                "provider": "demo",
+                "deny_tools": ["bash", "edit"],
+                "confirm_tools": ["write_file"],
+                "block_dangerous": True,
+            },
+        )
+        self.assertTrue(answer.get("ok"), answer)
+
+        text = self.config_path.read_text(encoding="utf-8")
+        self.assertFalse(
+            re.search(r'deny_tools\s*=\s*"', text),
+            "列表被写成了字符串（重启后会被当成非列表丢掉）",
+        )
+        values = load(self.config_path).values
+        self.assertEqual(values.get("deny_tool"), ["bash", "edit"], text)
+        self.assertEqual(values.get("confirm_tool"), ["write_file"], text)
+        self.assertTrue(values.get("block_dangerous"))
 
 
 class TestWebCostCap(unittest.TestCase):
@@ -3713,13 +3870,18 @@ class TestDocumentedNumbers(unittest.TestCase):
 
         root = pathlib.Path(__file__).resolve().parents[1]
         readme = (root / "README.md").read_text(encoding="utf-8")
-        source = (root / "tests" / "test_agentkit.py").read_text(encoding="utf-8")
 
         match = re.search(r"CI 会自动跑\W*?：?\s*([\d]+) 个测试", readme)
         self.assertIsNotNone(match, "README no longer states the test count")
         stated = int(match.group(1))
 
-        actual = len(re.findall(r"^\s+def test_", source, re.M))
+        # Count every file `unittest discover` runs, not just this one. The old
+        # guard counted `test_agentkit.py` while CI ran the whole directory, so it
+        # froze a wrong number into the docs and passed.
+        actual = sum(
+            len(re.findall(r"^\s+def test_", path.read_text(encoding="utf-8"), re.M))
+            for path in sorted((root / "tests").glob("test_*.py"))
+        )
         self.assertEqual(
             stated, actual,
             f"README says {stated} tests, the file defines {actual}",
@@ -3731,9 +3893,12 @@ class TestDocumentedNumbers(unittest.TestCase):
         import re
 
         root = pathlib.Path(__file__).resolve().parents[1]
-        source = (root / "tests" / "test_agentkit.py").read_text(encoding="utf-8")
         contributing = (root / "CONTRIBUTING.md").read_text(encoding="utf-8")
-        actual = len(re.findall(r"^\s+def test_", source, re.M))
+        # Same denominator as CI and as the README guard: the whole tests dir.
+        actual = sum(
+            len(re.findall(r"^\s+def test_", path.read_text(encoding="utf-8"), re.M))
+            for path in sorted((root / "tests").glob("test_*.py"))
+        )
         for match in re.finditer(r"([\d]+) 个测试", contributing):
             self.assertEqual(
                 int(match.group(1)), actual,
@@ -5209,8 +5374,12 @@ class TestBrowserApproval(unittest.TestCase):
                         self._post(
                             "/api/approve",
                             {
+                                # Exactly what the page sends: the composite key
+                                # it got from /api/sessions. Stripping the prefix
+                                # here used to hide the fact that the server
+                                # rebuilt the key and never matched it.
                                 "ws": 0,
-                                "id": session.split("::")[-1],
+                                "id": session,
                                 "approval": event["data"]["id"],
                                 "allow": answer,
                             },
@@ -5245,6 +5414,26 @@ class TestBrowserApproval(unittest.TestCase):
         blocked = [f for f in frames if f["kind"] == "tool_result" and f["data"].get("is_error")]
         self.assertTrue(blocked, "没人回答就是拒绝")
         self.assertEqual(self.server.hub.approvals.pending(), 0, "不能留下悬挂的审批")
+
+    def test_the_allowed_answer_actually_lands(self) -> None:
+        """点「允许」必须被服务端认下，而不是等满超时后记成用户拒绝。
+
+        这条钉的是 id 约定：页面持有 `{ws}::{session}` 复合键，服务端若再拼
+        一次 ws 就永远对不上，而旧测试恰好在客户端把前缀剥掉了。
+        """
+        session = self._post("/api/sessions", {})["id"]
+        self.assertIn("::", session, "会话 id 必须是复合键，前端拿到的就是它")
+        approval_id = self.server.hub.approvals.open(session, "list_dir", {"path": "."}, "x")
+        ok = self._post(
+            "/api/approve",
+            {"ws": 0, "id": session, "approval": approval_id, "allow": True},
+        )
+        self.assertTrue(ok.get("ok"), f"批准没有落地：{ok}")
+        self.assertTrue(
+            self.server.hub.approvals.wait(approval_id, timeout=1.0),
+            "批准之后 wait 应该直接返回 True，而不是等超时",
+        )
+        self.assertEqual(self.server.hub.approvals.pending(), 0)
 
     def test_an_answer_from_another_session_is_rejected(self) -> None:
         session = self._post("/api/sessions", {})["id"]

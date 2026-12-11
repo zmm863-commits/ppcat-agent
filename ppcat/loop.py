@@ -300,6 +300,10 @@ class Agent:
 
     def run(self, message: str | None = None) -> LoopResult:
         """One turn. `message=None` resumes from the log instead of adding one."""
+        # A new turn starts uncancelled. Without this, one "stop" click in the
+        # web shell (which reuses a session's token) cancelled every later turn
+        # of that conversation before the first model call.
+        self.cancel.reset()
         self._check_budget_once()
         if message is not None and message.strip():
             self.log.append(USER_MESSAGE, {"text": message.strip()}, durable=True)

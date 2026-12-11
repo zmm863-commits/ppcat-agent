@@ -224,6 +224,12 @@ def update_toml(path: Path, values: dict[str, Any], section: str = "agent") -> N
             return "true" if value else "false"
         if isinstance(value, (int, float)):
             return str(value)
+        if isinstance(value, (list, tuple)):
+            # Without this branch a list became the STRING "['bash']": valid
+            # TOML, wrong type, and `config.py` drops a non-list on the next
+            # start -- so deny_tools/confirm_tools saved from the settings page
+            # worked until the process restarted and then silently vanished.
+            return "[" + ", ".join(fmt(item) for item in value) + "]"
         # Newlines must become escapes. A literal newline inside a basic string
         # produces a file that cannot be parsed, and the settings page is
         # exactly where a multi-line persona comes from.
