@@ -220,6 +220,13 @@ class DeviceConfig:
     servo_cmd: str = ""
     mic_cmd: str = ""
     notify_cmd: str = ""
+    # XR-ESP32S3 视觉模块（见 ppcat/xr.py）。三个口各管一件事：
+    # 眼睛（出图地址，空 = 用 camera_cmd / 模拟）、判断（识别结果串口）、
+    # 腿（车体控制 host:port，空 = 舵机 / 模拟）。填了就优先于 shell 命令。
+    esp32_url: str = ""
+    esp32_serial: str = ""
+    esp32_control: str = ""
+    esp32_baud: int = 115200
     # 屏幕上那个齿轮改的就是这个文件。None = 没有可改的（比如测试里）
     settings_path: Any = None
     # 语音转文字。None = 没有识别服务，退回"只算响度"的老行为
@@ -250,6 +257,8 @@ class Frame:
     size: int
     digest: str
     simulated: bool = False
+    # 这一帧哪来的（正常为空；模块没出图时写原因，日志里看得见）。
+    source: str = ""
 
 
 def frame_signature(data: bytes) -> tuple[int, str]:
@@ -373,8 +382,24 @@ class Camera:
         self._prune()
         # The simulated frames are PNGs (hand-written encoder); a real camera
         # decides its own format, and JPEG is what they all default to.
-        suffix = ".jpg" if self.config.camera_cmd else ".png"
+        suffix = ".jpg" if (self.config.camera_cmd or self.config.esp32_url) else ".png"
         target = self.config.frames_dir / f"frame-{self.count:05d}{suffix}"
+        # 模块在手就用模块：它自己带 200 万像素摄像头和 ISP，主机不用再插
+        # USB 摄像头。模块挂了才退回 shell 命令，命令也没有才模拟。
+        if self.config.esp32_url:
+            try:
+                from . import xr
+
+                body = xr.fetch_frame(self.config.esp32_url)
+            except Exception as exc:  # noqa: BLE001 - 断电/热点掉了不该崩循环
+                self.failures += 1
+                frame = self._simulate(target)
+                frame.simulated = True
+                frame.source = f"模块没出图：{exc}"
+                return frame
+            target.write_bytes(body)
+            self.failures = 0
+            return self._describe(target)
         command = self.config.camera_cmd
         if not command:
             return self._simulate(target)
@@ -386,6 +411,7 @@ class Camera:
             self.failures += 1
             frame = self._simulate(target)
             frame.simulated = True
+            frame.source = f"拍照命令失败（{code}）：{output.strip()[:120]}"
             return frame
         self.failures = 0
         return self._describe(target)
@@ -516,18 +542,36 @@ class Voice:
 
 
 class Neck:
-    """Turn the head, if there is a head to turn."""
+    """Turn the head, if there is a head to turn.
+
+    有舵机走舵机；没有舵机但接了车体（XR 模块 + 小车底盘），就把"转到 N 度"
+    翻成方向脉冲——车没有脖子，但可以转个身，效果等价。
+    """
 
     def __init__(self, config: DeviceConfig):
         self.config = config
         self.angle = 0
+        self._body: Any = None
+
+    def _carbody(self) -> Any:
+        if self._body is None and self.config.esp32_control:
+            from . import xr
+
+            self._body = xr.CarBody(xr.parse_address(self.config.esp32_control))
+        return self._body
 
     def look(self, angle: int) -> str:
         target = max(-90, min(90, int(angle)))
         command = self.config.servo_cmd
         self.angle = target
         if not command:
-            return f"(模拟) 转到 {target} 度"
+            body = self._carbody()
+            if body is None:
+                return f"(模拟) 转到 {target} 度"
+            try:
+                return body.pulse(target)
+            except Exception as exc:  # noqa: BLE001 - 车没电了也不该崩机器人
+                return f"车体转向失败：{exc}"
         code, output = _run(command.replace("{angle}", str(target)))
         if code != 0:
             return f"舵机命令失败（{code}）：{output.strip()[:120]}"
@@ -635,19 +679,29 @@ CHATTY_LINES = {
 
 def trigger_message(frame: Frame, *, picture_changed: bool = True, loudness: float = 0.0,
                     said: list[str] | None = None, chatty: int = 1,
-                    heard: str = "") -> str:
+                    heard: str = "", observations: str = "") -> str:
     """The prompt that turns one changed picture (and maybe a sound) into a turn."""
     signals: list[str] = []
     if picture_changed:
         signals.append("画面和上一帧不一样了")
     if loudness > 0:
         signals.append(f"这一小段时间里有声音（响度 {loudness:.2f}，0 到 1）")
+    if observations:
+        signals.append("模块板端的识别结果有更新")
     lines = [
         "刚拍的一张画面就在这条消息里。" + ("；".join(signals) or "没有明显变化") + "。",
         "判断一下值不值得说话：",
         "- 有人、有新东西、有明显动静（画面或声音）：用 speak 说一句，需要的话用 look 转过去",
         *CHATTY_LINES.get(int(chatty), CHATTY_LINES[1]),
     ]
+    if observations:
+        # 板端已经认过的事实，比让模型看图猜更可靠——写在图片前面，
+        # 它既是线索也是权威：二维码写了什么、人脸是谁，不用再猜。
+        lines.insert(
+            1,
+            "模块自带的识别能力同时报了这些（这是板端算出来的事实，直接采信）：\n"
+            + observations,
+        )
     if heard:
         lines.insert(
             1,
@@ -670,6 +724,8 @@ def run_device(
     log: Callable[[str], None] | None = None,
 ) -> DeviceStats:
     """The device loop. Returns when `turns` is reached or `stop()` is true."""
+    from . import xr
+
     say_raw = log or (lambda line: None)
 
     def say(line: str) -> None:
@@ -688,6 +744,24 @@ def run_device(
     stats = DeviceStats()
     face_state = config.face_state       # may be None: no screen attached
 
+    # 板端识别的眼睛。打不开不算致命：设备继续跑，只是没有"它自己认出来"
+    # 这一路信号——模块的识别结果是加分项，不是这台机器活着的前提。
+    eye = None
+    if config.esp32_serial:
+        try:
+            eye = xr.SerialEye(config.esp32_serial, baud=config.esp32_baud)
+            eye.open_port()
+            say(f"[device] 板端识别串口 {config.esp32_serial}（{config.esp32_baud} 波特率）")
+        except Exception as exc:  # noqa: BLE001 - 没有串口也要继续当机器人
+            say(f"[device] 板端识别串口打不开：{exc}（这一路信号没有，其余照常）")
+            eye = None
+
+    def finish(result: DeviceStats) -> DeviceStats:
+        """所有出口都从这里走：串口要关，日志不能因为少关一个 fd 被人记住。"""
+        if eye is not None:
+            eye.close()
+        return result
+
     def express(mood: str, text: str | None = None, gaze: float | None = None) -> None:
         """Tell the screen what to show. No screen, no call."""
         if face_state is not None:
@@ -702,12 +776,13 @@ def run_device(
         sys.stderr.flush()
     previous: bytes | None = None
     previous_frame: Path | None = None
+    previous_obs: tuple = ()
     last_spoke = -1e9
 
     while True:
         if stop is not None and stop():
             say("[device] 收到停止信号")
-            return stats
+            return finish(stats)
 
         # 有人在对框里打字：这是他在跟我说话，比"画面变了"更要紧。
         typed = face_state.take_typed() if face_state is not None else ""
@@ -750,13 +825,21 @@ def run_device(
                 say(f"[device]    这一轮 {took:.1f}s")
             if config.turns and stats.triggers + stats.typed >= config.turns:
                 say(f"\n[device] 完成 {stats.triggers + stats.typed} 轮，退出")
-                return stats
+                return finish(stats)
             continue
 
         frame = camera.capture()
         stats.frames += 1
         if face_state is not None:
             face_state.see(frame.path)
+
+        # 板端识别：每帧顺手读一眼串口（非阻塞）。识别结果自己就是事件源——
+        # 一个人站着不动，画面字节几乎没变，但"人脸从无到有"仍然值得看一眼。
+        observations = eye.read() if eye is not None else []
+        observation_text = xr.summarize(observations) if observations else ""
+        observation_sig = tuple(item.signature() for item in observations)
+        observation_event = bool(observations) and observation_sig != previous_obs
+        previous_obs = observation_sig
 
         if camera.blind:
             # 相机连续失败：合成帧永远"有变化"，再触发就是拿钱买空气。
@@ -773,7 +856,7 @@ def run_device(
             # 而这里 `continue` 跳过了它——少了这两行，瞎了的设备会永远转下去。
             if config.max_frames and stats.frames >= config.max_frames:
                 say(f"[device] 看满 {stats.frames} 帧（相机没出图），退出")
-                return stats
+                return finish(stats)
             pause = min(config.interval * (2 ** min(stats.blind_frames - 1, 5)), 60.0)
             config.sleep(pause)
             continue
@@ -798,11 +881,16 @@ def run_device(
                     if heard_text:
                         stats.understood += 1
                         say(f"[device]    听清了：{heard_text}")
-        if picture_changed or loudness >= config.loudness:
+        if picture_changed or loudness >= config.loudness or observation_event:
             face("(⊙_⊙)", "注意到变化")
-            # 让眼睛看向"有动静的那一边"。算不出来就不动——乱瞟比不看更像坏了。
+            # 眼睛看哪：板端给了人脸框就用它（那是真检测，比帧差猜的准）；
+            # 没有模块才退回前后帧差。算不出来就不动——乱瞟比不看更像坏了。
             gaze = None
-            if face_state is not None and config.gaze_cmd:
+            for item in observations:
+                if item.gaze is not None:
+                    gaze = item.gaze
+                    break
+            if gaze is None and face_state is not None and config.gaze_cmd:
                 from .face import gaze_from_frames
 
                 gaze = gaze_from_frames(previous_frame, frame.path, decoder=config.gaze_cmd)
@@ -814,11 +902,18 @@ def run_device(
                     f"[device] 第 {stats.triggers} 次触发：{frame.path.name} "
                     f"（{frame.size} 字节{'，模拟' if frame.simulated else ''}）"
                 )
+                reasons: list[str] = []
                 if picture_changed:
-                    why = "画面变了"
-                else:
-                    why = f"有声音（{loudness:.2f}）"
+                    reasons.append("画面变了")
+                if loudness >= config.loudness:
+                    reasons.append(f"有声音（{loudness:.2f}）")
+                if observation_event:
+                    reasons.append("板端识别有新结果")
+                why = "，".join(reasons) or "画面变了"
                 say(f"\n[device]    信号：{why}")
+                if observation_text:
+                    for line in observation_text.splitlines():
+                        say(f"[device]    板端：{line.lstrip('- ')}")
                 notify(config, "它有动静了", f"第 {stats.triggers} 次 · {why}")
                 express("think")
                 try:
@@ -832,6 +927,7 @@ def run_device(
                                 said=recent_speech(agent),
                                 chatty=_chatty(config),
                                 heard=heard_text,
+                                observations=observation_text,
                             ),
                             "images": [str(frame.path)],
                         },
@@ -863,10 +959,10 @@ def run_device(
 
         if config.turns and stats.triggers >= config.turns:
             say(f"\n[device] 完成 {stats.triggers} 次触发，退出")
-            return stats
+            return finish(stats)
         if config.max_frames and stats.frames >= config.max_frames:
             say(f"[device] 看满 {stats.frames} 帧，退出")
-            return stats
+            return finish(stats)
         # 等人说话，而不是死睡一个 interval——说完话屏幕要立刻有反应
         _nap(config, config.interval, face_state)
 

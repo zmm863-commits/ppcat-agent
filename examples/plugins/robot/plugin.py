@@ -6,10 +6,16 @@
     look(30)            把头转到 30 度
     wait()              判断之后决定不出声
 
-硬件不在这里驱动，而是由三条命令接进来（环境变量）：
+接上车体（XR-ESP32S3 视觉模块 + 小车底盘，环境变量 PPCAT_ESP32_CONTROL）后
+多一个：
+
+    move("forward")     走一下，seconds 秒后自动停
+
+硬件不在这里驱动，而是由命令接进来（环境变量）：
 
     PPCAT_SPEAK_CMD="termux-tts-speak {text}"
     PPCAT_SERVO_CMD="python3 ~/servo.py {angle}"
+    PPCAT_ESP32_CONTROL="192.168.4.1:2001"   # 车体，走 TCP 五字节帧
 
 命令里用 {text} / {angle} 占位，其余部分原样执行。没配就走模拟：
 说出来的是文字，转过去的是角度，都进日志——所以没有硬件也能把整条链路跑通。
@@ -60,6 +66,9 @@ def register(ctx) -> None:
         speak_cmd=os.environ.get("PPCAT_SPEAK_CMD", ""),
         servo_cmd=os.environ.get("PPCAT_SERVO_CMD", ""),
         notify_cmd=os.environ.get("PPCAT_NOTIFY_CMD", ""),
+        # 接了车体（XR-ESP32S3 视觉模块 + 小车底盘）时，look 的角度会翻成
+        # 转向脉冲；没接就是原来的舵机/模拟。
+        esp32_control=os.environ.get("PPCAT_ESP32_CONTROL", ""),
     )
     voice = Voice(config)
     neck = Neck(config)
@@ -139,6 +148,46 @@ def register(ctx) -> None:
         fn=neck.look,
         effect="idempotent",  # 同一个角度转两次，结果一样
     )
+
+    # 接了车体才有这个动作：底盘协议是 5 字节帧（FF 00 指令 00 FF），
+    # 走出去了就是走出去了，重跑等于再走一遍——所以副作用档是 external。
+    if config.esp32_control:
+        from ppcat.xr import CarBody, parse_address
+
+        body = CarBody(parse_address(config.esp32_control))
+
+        def move(direction: str, seconds: float = 1.0) -> str:
+            """走过去看：底盘动一下就停。模型说不清方向时它自己会试。"""
+            try:
+                outcome = body.move(str(direction), float(seconds))
+            except Exception as exc:  # noqa: BLE001 - 车没电/热点掉了不该崩
+                return f"车体没动：{exc}（本轮完成，不要再调用工具）"
+            return outcome + "（本轮完成，不要再调用工具）"
+
+        ctx.add_tool(
+            name="move",
+            description=(
+                "让小车走一下：forward 前进、back 后退、left 左转、right 右转、"
+                "stop 停车。走 seconds 秒后自动停。只在真的需要靠近或让开时用。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["forward", "back", "left", "right", "stop"],
+                        "description": "方向",
+                    },
+                    "seconds": {
+                        "type": "number",
+                        "description": "走几秒（默认 1，上限 30）",
+                    },
+                },
+                "required": ["direction"],
+            },
+            fn=move,
+            effect="external",  # 走出去了就是走出去了，重跑等于再走一遍
+        )
 
     ctx.add_tool(
         name="wait",

@@ -251,6 +251,21 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--camera", default="", metavar="CMD", help="拍照命令，用 {out} 占位")
     device.add_argument("--speak", default="", metavar="CMD", help="说话命令，用 {text} 占位")
     device.add_argument(
+        "--esp32", default="", metavar="URL",
+        help="XR-ESP32S3 视觉模块的出图地址（如 http://192.168.4.1）；"
+             "填 auto 会自动探测模块在哪（单帧 /capture 优先，其次 :81/stream）",
+    )
+    device.add_argument(
+        "--esp32-serial", default="", metavar="DEV",
+        help="模块识别结果的串口（如 /dev/ttyUSB0，115200 8N1）：人脸/颜色/二维码"
+             "从这里进来，配了它识别结果才会进提示词",
+    )
+    device.add_argument(
+        "--esp32-control", default="", metavar="HOST:PORT",
+        help="小车底盘控制地址（TCP 2001，协议 FF 00 指令 00 FF）；"
+             "配了它 look 的角度会翻成转向脉冲，模型还能用 move 走位",
+    )
+    device.add_argument(
         "--tts", default="", choices=["", "mimo"],
         help="改用 MiMo-V2.5-TTS 出声（带语气，比系统喇叭像人）。"
              "需要 MIMO_API_KEY；不填就还是走 --speak",
@@ -967,15 +982,36 @@ def cmd_device(args: argparse.Namespace) -> int:
     A robot that cannot be replayed afterwards is just a toy that surprised you.
     """
     from . import device as dev
+    from . import xr as xr_module
     from .plat import data_dir
 
     workspace = Path(args.workspace).resolve()
     skills = _load_skills(args)
 
+    # 视觉模块的三个口先接线：眼睛（出图）、判断（识别串口）、腿（车体）。
+    # auto 探测放最前——探不到就退回后面的本机相机，用户不用改两次参数。
+    esp32_url = (getattr(args, "esp32", "") or "").strip()
+    if esp32_url.lower() in ("auto", "1", "yes", "on"):
+        try:
+            esp32_url = xr_module.probe()
+        except Exception as exc:  # noqa: BLE001 - 探不到就用本机相机，不拦启动
+            print(f"[device] 视觉模块没探到：{exc}；改用本机相机", file=sys.stderr)
+            esp32_url = ""
+    if esp32_url:
+        print(f"[device] 视觉模块出图 {esp32_url}", file=sys.stderr)
+    esp32_serial = (getattr(args, "esp32_serial", "") or "").strip()
+    esp32_control = xr_module.parse_address(getattr(args, "esp32_control", "") or "")
+    if esp32_url:
+        os.environ["PPCAT_ESP32_URL"] = esp32_url
+    if esp32_serial:
+        os.environ["PPCAT_ESP32_SERIAL"] = esp32_serial
+    if esp32_control:
+        os.environ["PPCAT_ESP32_CONTROL"] = esp32_control
+
     # Nothing configured? Ask the machine what it can do. A user with an old
     # phone should not have to know that the binary is called
     # termux-camera-photo before the thing says anything.
-    if not (args.camera and args.speak):
+    if not ((args.camera or esp32_url) and args.speak):
         backend = dev.detect_backends()
         print(backend.describe(), file=sys.stderr)
         args.camera = args.camera or backend.camera
@@ -986,6 +1022,9 @@ def cmd_device(args: argparse.Namespace) -> int:
         args.mic = args.mic or backend.mic
         if backend.notify:
             os.environ.setdefault("PPCAT_NOTIFY_CMD", backend.notify)
+    if esp32_url:
+        # 模块在手就别再挂本机相机：两套眼睛只会让日志里多一行没用的命令。
+        args.camera = ""
 
     # The action layer is a plugin, and plugins read the environment. Passing
     # --speak without exporting it meant the model's speak tool still used the
@@ -1036,6 +1075,9 @@ def cmd_device(args: argparse.Namespace) -> int:
         servo_cmd=args.servo,
         mic_cmd=args.mic,
         notify_cmd=os.environ.get("PPCAT_NOTIFY_CMD", ""),
+        esp32_url=esp32_url,
+        esp32_serial=esp32_serial,
+        esp32_control=esp32_control,
         asr=recognizer,
         tts=speaker if speaker.available() else None,
         loudness=args.loudness,
@@ -1124,8 +1166,13 @@ def cmd_device(args: argparse.Namespace) -> int:
         f"[device] 工作区 {workspace}\n"
         f"[device] 每 {config.interval:g}s 看一次，静默 {config.cooldown:g}s，"
         f"变化阈值 {config.threshold:g}\n"
-        f"[device] 相机 {'模拟' if not config.camera_cmd else config.camera_cmd}\n"
-        f"[device] 日志 {log_path}",
+        f"[device] 相机 "
+        + (config.esp32_url or ("模拟" if not config.camera_cmd else config.camera_cmd))
+        + "\n"
+        + (f"[device] 板端识别 {config.esp32_serial}（{config.esp32_baud} 波特率）\n"
+           if config.esp32_serial else "")
+        + (f"[device] 车体 {config.esp32_control}\n" if config.esp32_control else "")
+        + f"[device] 日志 {log_path}",
         file=sys.stderr,
     )
 
