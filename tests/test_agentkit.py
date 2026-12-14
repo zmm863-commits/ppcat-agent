@@ -2723,6 +2723,10 @@ class TestCliRunResumeSmoke(unittest.TestCase):
         root = _tmpdir()
         env = dict(os.environ, PPCAT_HOME=str(root / "home"))
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        # Windows 的子进程默认按 cp1252 写管道，中文一过就炸；UTF-8 模式让
+        # 两头说同一种语言（见 _run 的 encoding）。
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         return env
 
     def _run(self, args: list[str], cwd: Path) -> tuple[int, str]:
@@ -2730,9 +2734,13 @@ class TestCliRunResumeSmoke(unittest.TestCase):
 
         done = subprocess.run(
             [__import__("sys").executable, "-m", "ppcat.cli", *args],
-            cwd=str(cwd), capture_output=True, text=True, env=self._env(), timeout=120,
+            cwd=str(cwd), capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            env=self._env(), timeout=120,
         )
-        return done.returncode, done.stdout + done.stderr
+        # reader 线程解码失败时 stdout/stderr 会是 None（Windows cp1252 那一跤
+        # 就是这么摔的）——读出来先兜住，别让 TypeError 盖掉真正的退出码。
+        return done.returncode, (done.stdout or "") + (done.stderr or "")
 
     def test_run_exits_zero_and_writes_a_log(self) -> None:
         workspace = _tmpdir()
@@ -6538,10 +6546,17 @@ class TestDeviceSafety(unittest.TestCase):
         """超时只杀 shell 时，它起的子进程会继续占 CPU。"""
         import time
 
-        from ppcat.plat import run_bounded
+        from ppcat.plat import WINDOWS, run_bounded
 
+        # cmd.exe 里没有 sleep，`sleep 30; echo never` 会立刻报错退出、
+        # 永远等不到超时——Windows 分支改用自带的 ping 计时（约 29 秒），
+        # 它同样是「shell 起的子进程」，正好压 taskkill /T 那条杀树路径。
+        if WINDOWS:
+            command = "ping -n 30 127.0.0.1 >NUL"
+        else:
+            command = "sleep 30; echo never"
         started = time.monotonic()
-        code, out, err, timed_out = run_bounded("sleep 30; echo never", timeout=0.5)
+        code, out, err, timed_out = run_bounded(command, timeout=0.5)
         elapsed = time.monotonic() - started
         self.assertTrue(timed_out)
         self.assertLess(elapsed, 10, "不许等 sleep 自己结束")
