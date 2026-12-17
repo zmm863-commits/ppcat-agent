@@ -3066,10 +3066,14 @@ def _mcp_spec(name: str, script: Path) -> str:
     import shlex
     import subprocess as _subprocess
 
+    # Windows 的子进程默认按 locale 编码读写管道（cp1252），父进程这一侧
+    # 按 MCP 规范固定 UTF-8，于是中文参数一进服务器就成乱码。-X utf8 让
+    # 假服务器这边也用 UTF-8，跟真实服务器该有的行为对齐。
+    python = [sys.executable, "-X", "utf8"]
     if _os.name == "nt":
-        command = _subprocess.list2cmdline([sys.executable, str(script)])
+        command = _subprocess.list2cmdline([*python, str(script)])
     else:
-        command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+        command = " ".join(shlex.quote(part) for part in [*python, str(script)])
     return f"{name}={command}"
 
 
@@ -3415,12 +3419,17 @@ class TestAgentsMd(unittest.TestCase):
             __import__("os").environ,
             PPCAT_HOME=str(workspace / "home"),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+            # Windows 子进程默认按 cp1252 写管道，中文会让父进程解码失败、
+            # communicate 把 stderr 留成 None——照 _run 的修法两头都指 UTF-8。
+            PYTHONUTF8="1",
+            PYTHONIOENCODING="utf-8",
         )
         done = subprocess.run(
             [sys.executable, "-m", "ppcat.cli", "run", "hi", "--provider", "demo"],
-            cwd=str(workspace), capture_output=True, text=True, env=env, timeout=120,
+            cwd=str(workspace), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=env, timeout=120,
         )
-        self.assertEqual(done.returncode, 0, done.stderr[-500:])
+        self.assertEqual(done.returncode, 0, (done.stderr or "")[-500:])
         log_path = next((workspace / ".ppcat" / "sessions").glob("*.jsonl"))
         start = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
         system = start["data"]["system"]

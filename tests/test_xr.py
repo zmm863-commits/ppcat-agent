@@ -251,7 +251,12 @@ class TestSerialEye(unittest.TestCase):
         eye = xr.SerialEye("/dev/ttyFAKE-that-does-not-exist")
         with self.assertRaises(xr.XRError) as caught:
             eye.open_port()
-        self.assertIn("打不开", str(caught.exception))
+        # Windows 没有 termios，走的是「当前系统不支持」这条更早的分支；
+        # 两个分支都要变成人话报告，不能漏出 raw OSError。
+        if os.name == "posix":
+            self.assertIn("打不开", str(caught.exception))
+        else:
+            self.assertIn("当前系统", str(caught.exception))
 
     @unittest.skipUnless(os.name == "posix", "串口只在 POSIX 上")
     def test_lines_out_of_a_pipe_become_observations(self) -> None:
