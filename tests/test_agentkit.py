@@ -1097,7 +1097,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Skill 1", ok.content)
         bad = registry.run([{"id": "b", "name": "load_skill", "arguments": {"name": "ghost"}}])[0]
         self.assertTrue(bad.is_error)
-        self.assertIn("no such skill", bad.content)
+        # 参数校验先拦下不合法的 enum（名字必须在目录里），错误里给出可选值；
+        # 这一步发生在调用工具之前，所以它取代了原来工具内部那句 "no such skill"。
+        self.assertIn("must be one of", bad.content)
+        self.assertIn("skill-00", bad.content)
 
     def test_skill_files_load_from_a_directory(self) -> None:
         root = _tmpdir() / "skills"
@@ -1935,6 +1938,18 @@ class TestConfig(unittest.TestCase):
         args = parser.parse_args(["web"])
         self.assertEqual(args.max_cost, 0.05, "Web 壳也要吃同一个上限")
         self.assertEqual(args.price_in, 0.28)
+
+    def test_mcp_specs_are_a_list_from_the_config(self) -> None:
+        from ppcat.cli import apply_defaults, build_parser
+        from ppcat.config import load
+
+        path = self._write('[agent]\nmcp = ["fetch=uvx mcp-server-fetch", "fs=python3 fs.py"]\n')
+        defaults = load(path).as_defaults()
+        self.assertEqual(defaults["mcp"], ["fetch=uvx mcp-server-fetch", "fs=python3 fs.py"])
+        parser = build_parser()
+        apply_defaults(parser, defaults)
+        args = parser.parse_args(["run", "hi"])
+        self.assertEqual(len(args.mcp), 2)
 
     def test_a_broken_cost_value_does_not_take_the_config_down(self) -> None:
         from ppcat.config import load
@@ -2998,6 +3013,284 @@ class TestDangerousPatterns(unittest.TestCase):
             ToolCall(id="x", name="my_shell", arguments={"command": "rm -rf /"})
         )
         self.assertFalse(verdict.allowed)
+
+
+# --- 11f3. MCP：接上社区的工具生态 -----------------------------------------
+
+
+_FAKE_MCP_SERVER = r"""
+import json, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    mid = message.get("id")
+    if mid is None:
+        continue                       # notification (initialized)
+    if method == "initialize":
+        result = {
+            "protocolVersion": (message.get("params") or {}).get("protocolVersion", "2025-11-25"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fake", "version": "0.1"},
+        }
+    elif method == "tools/list":
+        result = {"tools": [
+            {"name": "echo", "description": "Echo text back.",
+             "inputSchema": {"type": "object",
+                             "properties": {"text": {"type": "string"}},
+                             "required": ["text"]}},
+            {"name": "fail", "description": "Always reports an error.",
+             "inputSchema": {"type": "object", "properties": {}}},
+        ]}
+    elif method == "tools/call":
+        params = message.get("params") or {}
+        if params.get("name") == "echo":
+            text = str((params.get("arguments") or {}).get("text") or "")
+            result = {"content": [{"type": "text", "text": "echo: " + text}], "isError": False}
+        else:
+            result = {"content": [{"type": "text", "text": "boom"}], "isError": True}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": mid,
+                          "error": {"code": -32601, "message": "no method"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+"""
+
+
+def _mcp_spec(name: str, script: Path) -> str:
+    """A NAME=COMMAND spec for the fake server, quoted for this platform."""
+    import os as _os
+    import shlex
+    import subprocess as _subprocess
+
+    if _os.name == "nt":
+        command = _subprocess.list2cmdline([sys.executable, str(script)])
+    else:
+        command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+    return f"{name}={command}"
+
+
+class TestMcpClient(unittest.TestCase):
+    """stdio 上的 MCP：握手、发现、调用、出错，全部用真的子进程走一遍。"""
+
+    def setUp(self) -> None:
+        self.root = _tmpdir()
+        self.script = self.root / "fake_mcp.py"
+        self.script.write_text(_FAKE_MCP_SERVER, encoding="utf-8")
+        self.spec = _mcp_spec("fake", self.script)
+
+    def tearDown(self) -> None:
+        from ppcat.mcp import shutdown_all
+
+        shutdown_all()
+
+    def test_a_stdio_server_lists_and_runs_tools(self) -> None:
+        from ppcat.mcp import attach, start_all
+
+        clients = start_all([self.spec], cwd=self.root)
+        try:
+            self.assertEqual(len(clients), 1, "服务器没起来")
+            server = clients[0]
+            self.assertEqual(server.server_info.get("name"), "fake")
+            self.assertEqual(server.protocol, "2025-11-25")
+
+            registry = default_tools(self.root)
+            added = attach(registry, clients)
+            self.assertIn("mcp_fake_echo", added)
+            # MCP 工具按最保守的档：它能碰到本进程之外的世界。
+            self.assertEqual(registry.effect_of("mcp_fake_echo"), "external")
+
+            result = registry.run(
+                [{"id": "c1", "name": "mcp_fake_echo", "arguments": {"text": "你好"}}]
+            )[0]
+            self.assertFalse(result.is_error, result.content)
+            self.assertEqual(result.content, "echo: 你好")
+        finally:
+            for server in clients:
+                server.close()
+
+    def test_an_error_result_from_the_server_is_a_tool_error(self) -> None:
+        from ppcat.mcp import attach, start_all
+
+        clients = start_all([self.spec], cwd=self.root)
+        try:
+            registry = default_tools(self.root)
+            attach(registry, clients)
+            result = registry.run([{"id": "c1", "name": "mcp_fake_fail", "arguments": {}}])[0]
+            self.assertTrue(result.is_error)
+            self.assertIn("boom", result.content)
+        finally:
+            for server in clients:
+                server.close()
+
+    def test_tool_arguments_are_validated_against_the_mcp_schema(self) -> None:
+        """MCP 的 inputSchema 就是 JSON Schema，校验对两种工具一视同仁。"""
+        from ppcat.mcp import attach, start_all
+
+        clients = start_all([self.spec], cwd=self.root)
+        try:
+            registry = default_tools(self.root)
+            attach(registry, clients)
+            result = registry.run([{"id": "c1", "name": "mcp_fake_echo", "arguments": {}}])[0]
+            self.assertTrue(result.is_error)
+            self.assertIn("text", result.content)
+            self.assertIn("required", result.content)
+        finally:
+            for server in clients:
+                server.close()
+
+    def test_a_broken_server_is_reported_and_skipped(self) -> None:
+        from ppcat.mcp import start_all
+
+        import contextlib
+        import io
+        import shlex
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            clients = start_all(
+                ["bad=" + shlex.quote(sys.executable) + " -c 'import sys; sys.exit(3)'"],
+                cwd=self.root,
+            )
+        self.assertEqual(clients, [])
+        self.assertIn("bad", err.getvalue())
+
+    def test_tool_names_are_provider_safe(self) -> None:
+        from ppcat.mcp import _tool_name
+
+        name = _tool_name("my server!", "weird.tool name " * 10)
+        self.assertLessEqual(len(name), 64)
+        self.assertRegex(name, r"^[A-Za-z0-9_-]+$")
+        self.assertNotEqual(_tool_name("a", "search"), _tool_name("b", "search"))
+
+    def test_the_cli_flag_lists_mcp_tools(self) -> None:
+        """`ppcat tools --mcp` 是新手验证「接上了没有」的第一条命令。"""
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["tools", "--mcp", self.spec])
+        self.assertEqual(code, 0)
+        self.assertIn("mcp_fake_echo", out.getvalue())
+        self.assertIn("external", next(l for l in out.getvalue().splitlines() if "mcp_fake_echo" in l))
+
+
+# --- 11f4. 项目约定（AGENTS.md）与工具参数校验 -----------------------------
+
+
+class TestAgentsMd(unittest.TestCase):
+    def test_a_workspace_with_agents_md_gets_it_in_the_system_prompt(self) -> None:
+        import subprocess
+
+        workspace = _tmpdir()
+        (workspace / "AGENTS.md").write_text(
+            "# 项目约定\n- 测试命令：python3 -m unittest\n", encoding="utf-8"
+        )
+        env = dict(
+            __import__("os").environ,
+            PPCAT_HOME=str(workspace / "home"),
+            PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+        )
+        done = subprocess.run(
+            [sys.executable, "-m", "ppcat.cli", "run", "hi", "--provider", "demo"],
+            cwd=str(workspace), capture_output=True, text=True, env=env, timeout=120,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-500:])
+        log_path = next((workspace / ".ppcat" / "sessions").glob("*.jsonl"))
+        start = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+        system = start["data"]["system"]
+        self.assertIn("python3 -m unittest", system, "AGENTS.md 必须写进系统提示")
+        self.assertIn("项目约定", system)
+
+    def test_missing_or_empty_is_not_a_block(self) -> None:
+        from ppcat.agentsmd import read
+
+        self.assertEqual(read(_tmpdir()), "")
+        empty = _tmpdir()
+        (empty / "AGENTS.md").write_text("  \n", encoding="utf-8")
+        self.assertEqual(read(empty), "")
+
+    def test_a_huge_file_is_truncated_loudly(self) -> None:
+        from ppcat.agentsmd import MAX_CHARS, read
+
+        root = _tmpdir()
+        (root / "AGENTS.md").write_text("x" * (MAX_CHARS * 3), encoding="utf-8")
+        text = read(root)
+        self.assertIn("已省略", text)
+        self.assertLess(len(text), MAX_CHARS + 200)
+
+
+class TestArgumentValidation(unittest.TestCase):
+    SCHEMA = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "limit": {"type": "integer"},
+            "fmt": {"type": "string", "enum": ["css", "list"]},
+            "items": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["path"],
+    }
+
+    def test_bad_arguments_are_rejected_before_the_tool_runs(self) -> None:
+        called: list[dict] = []
+
+        def remember(**kwargs):
+            called.append(kwargs)
+            return "ok"
+
+        registry = ToolRegistry()
+        registry.add(
+            Tool(
+                name="probe",
+                description="probe",
+                parameters=self.SCHEMA,
+                fn=remember,
+                effect="none",
+            )
+        )
+        missing = registry.run([{"id": "1", "name": "probe", "arguments": {"limit": 5}}])[0]
+        self.assertTrue(missing.is_error)
+        self.assertIn("path", missing.content)
+        wrong_type = registry.run(
+            [{"id": "2", "name": "probe", "arguments": {"path": "a", "limit": "five"}}]
+        )[0]
+        self.assertTrue(wrong_type.is_error)
+        self.assertIn("integer", wrong_type.content)
+        bad_enum = registry.run(
+            [{"id": "3", "name": "probe", "arguments": {"path": "a", "fmt": "jpg"}}]
+        )[0]
+        self.assertTrue(bad_enum.is_error)
+        self.assertIn("css", bad_enum.content)
+        self.assertEqual(called, [], "参数不合法时工具一次都不该被调用")
+
+        good = registry.run(
+            [{"id": "4", "name": "probe",
+              "arguments": {"path": "a", "limit": 3, "fmt": "css", "items": ["x"]}}]
+        )[0]
+        self.assertFalse(good.is_error, good.content)
+        self.assertEqual(len(called), 1)
+
+    def test_bool_is_not_an_integer(self) -> None:
+        from ppcat.tools import validate_arguments
+
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+        self.assertIsNotNone(validate_arguments(schema, {"n": True}))
+
+    def test_nested_and_enum_type_confusion(self) -> None:
+        from ppcat.tools import validate_arguments
+
+        schema = {"type": "object", "properties": {"n": {"type": "integer", "enum": [1, 2]}}}
+        # Python 里 True == 1；校验必须按 JSON 语义把它们分开
+        self.assertIsNotNone(validate_arguments(schema, {"n": True}))
+        self.assertIsNone(validate_arguments(schema, {"n": 1}))
+        self.assertIsNotNone(validate_arguments({"type": "array", "items": {"type": "string"}}, [1]))
 
 
 # --- 11g. session isolation -----------------------------------------------

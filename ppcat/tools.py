@@ -52,6 +52,89 @@ EFFECT_EXTERNAL = "external"
 EFFECT_CLASSES = (EFFECT_NONE, EFFECT_IDEMPOTENT, EFFECT_EXTERNAL)
 
 
+def validate_arguments(schema: Any, arguments: Any, path: str = "arguments") -> str | None:
+    """Check `arguments` against the subset of JSON Schema tool schemas use.
+
+    Returns an error sentence, or None when the call looks valid. This is the
+    cheap half of "checked inputs": a missing required field or a string where
+    an integer was asked for is the most common model mistake, and running the
+    tool anyway produces a traceback that teaches the model nothing. Checking
+    first turns it into "argument 'limit' must be an integer" -- and for a
+    write tool, means the write never happened.
+
+    Deliberately a subset: `required`, `type`, `enum`, `items`, nested
+    `properties`, plus `additionalProperties: false` when a schema sets it.
+    Unknown keywords are ignored. This is validation for the model's benefit,
+    not a conformance suite for JSON Schema.
+    """
+    if not isinstance(schema, dict):
+        return None
+
+    def type_of(value: Any) -> str:
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "boolean"
+        if isinstance(value, int):
+            return "integer"
+        if isinstance(value, float):
+            return "number"
+        if isinstance(value, str):
+            return "string"
+        if isinstance(value, list):
+            return "array"
+        if isinstance(value, dict):
+            return "object"
+        return type(value).__name__
+
+    expected = schema.get("type")
+    if isinstance(expected, str):
+        actual = type_of(arguments)
+        ok = (
+            actual == expected
+            or (expected == "number" and actual == "integer")
+            or (expected == "null" and arguments is None)
+        )
+        if not ok:
+            return f"{path} must be a {expected}, got {actual} ({arguments!r:.60})"
+
+    if "enum" in schema:
+        choices = schema.get("enum") or []
+        # Compare JSON encodings: Python's True == 1 would let a boolean through
+        # an enum of [1], and this is exactly the kind of argument confusion the
+        # check exists to catch.
+        import json as _json
+
+        encoded = _json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
+        allowed = {_json.dumps(choice, ensure_ascii=False, sort_keys=True, default=str) for choice in choices}
+        if encoded not in allowed:
+            return f"{path} must be one of {choices!r}, got {arguments!r:.60}"
+
+    if isinstance(arguments, dict):
+        for name in schema.get("required") or []:
+            if name not in arguments:
+                return f"{path} is missing required argument {name!r}"
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            if schema.get("additionalProperties") is False:
+                extra = sorted(set(arguments) - set(properties))
+                if extra:
+                    return f"{path} has unexpected argument(s) {extra}"
+            for name, sub in properties.items():
+                if name in arguments:
+                    problem = validate_arguments(sub, arguments[name], f"{path}.{name}")
+                    if problem:
+                        return problem
+    if isinstance(arguments, list):
+        items = schema.get("items")
+        if isinstance(items, dict):
+            for index, value in enumerate(arguments):
+                problem = validate_arguments(items, value, f"{path}[{index}]")
+                if problem:
+                    return problem
+    return None
+
+
 def truncate(text: str, limit: int) -> tuple[str, bool]:
     """Head/tail keep, middle dropped. The result never exceeds `limit`.
 
@@ -493,6 +576,20 @@ class ToolRegistry:
                 call_id=call_id,
                 name=name,
                 content=f"ERROR: arguments must be an object, got {type(arguments).__name__}",
+                is_error=True,
+            )
+        # Validate before calling: a bad argument must not reach the tool. The
+        # error names the field and echoes the schema so the next attempt can be
+        # right; and for a write tool it means nothing was written by accident.
+        problem = validate_arguments(tool.parameters, arguments)
+        if problem:
+            return ToolResult(
+                call_id=call_id,
+                name=name,
+                content=(
+                    f"ERROR: invalid arguments for {name}: {problem}\n"
+                    f"expected schema: {json.dumps(tool.parameters, ensure_ascii=False)}"
+                ),
                 is_error=True,
             )
         try:

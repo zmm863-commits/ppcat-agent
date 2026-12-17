@@ -57,6 +57,7 @@ _KEYS: dict[str, tuple[str, type]] = {
     # file keeps the plural spelling because it reads as a list. Mapping the
     # plural key onto a plural dest meant the value landed on an attribute
     # nothing ever read, so `deny_tools = ["bash"]` was silently dead config.
+    "mcp": ("mcp", list),
     "deny_tools": ("deny_tool", list),
     "confirm_tools": ("confirm_tool", list),
     "block_dangerous": ("block_dangerous", bool),
@@ -204,6 +205,10 @@ max_steps = 12             # 一轮最多多少步
 max_tokens = 8192          # 单次回复的输出上限；太小会把大文件写截断
 retries = 3                # 可重试失败的最大尝试次数
 lazy_tools = "auto"        # auto | on | off —— 工具 schema 是否按需挂载
+
+# MCP 服务器（stdio）：每条 "名字=命令"，工具会以 mcp_<名字>_<工具> 出现。
+# 社区的工具生态（搜索、数据库、浏览器、GitHub…）多数以 MCP server 提供。
+# mcp = ["fetch=uvx mcp-server-fetch", "github=npx -y @modelcontextprotocol/server-github"]
 
 # 完成门：模型说完相当于没说，这条命令退出 0 才算完成。
 # check = "python3 -m unittest discover"

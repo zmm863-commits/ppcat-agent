@@ -113,6 +113,17 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument("--skills", default=None, help="directory of skill .md files")
         p.add_argument(
+            "--mcp",
+            action="append",
+            default=[],
+            metavar="NAME=COMMAND",
+            help=(
+                "start an MCP server over stdio and expose its tools (repeatable), "
+                "e.g. --mcp 'fetch=uvx mcp-server-fetch'. Tools are named "
+                "mcp_<server>_<tool> and are classified external."
+            ),
+        )
+        p.add_argument(
             "--max-cost",
             type=float,
             default=None,
@@ -312,6 +323,10 @@ def build_parser() -> argparse.ArgumentParser:
     tools_cmd.add_argument(
         "--plugin", action="append", default=[], metavar="FILE_OR_NAME",
         help="include this plugin's tools (repeatable)",
+    )
+    tools_cmd.add_argument(
+        "--mcp", action="append", default=[], metavar="NAME=COMMAND",
+        help="include an MCP server's tools (repeatable)",
     )
 
     tool_cmd = sub.add_parser(
@@ -543,6 +558,22 @@ def _audit_plugin(args: argparse.Namespace) -> int:
         print("        但它加载失败了，真正装上去也不会生效。")
         return 1
     return 0
+
+
+def _apply_mcp(args: argparse.Namespace, tools, workspace: Path) -> list:
+    """Start MCP servers from --mcp and register their tools.
+
+    A server that cannot start is reported and skipped -- same rule as plugins:
+    one broken tool source must not make the agent unusable.
+    """
+    specs = list(getattr(args, "mcp", []) or [])
+    if not specs:
+        return []
+    from .mcp import attach, start_all
+
+    clients = start_all(specs, cwd=workspace)
+    attach(tools, clients)
+    return clients
 
 
 def _apply_plugins(args: argparse.Namespace, tools, skills, workspace: Path) -> str | None:
@@ -787,6 +818,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     log_path = session_dir / f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
 
     extra = skills.full_text() if args.inject_all_skills else ""
+    from .agentsmd import read as read_agents_md
+
+    # 项目自己的约定（AGENTS.md，社区通行格式）先进提示词，再是显式注入的技能全文。
+    extra = "\n\n".join(part for part in (read_agents_md(workspace), extra) if part)
     log = new_session(
         log_path,
         persona=args.persona,
@@ -798,6 +833,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if len(skills):
         register_skill_tool(tools, skills)
     _apply_plugins(args, tools, skills, workspace)
+    _apply_mcp(args, tools, workspace)
     _apply_policy(args, tools)
     tools, lazy_reason = _maybe_lazy(tools, args.lazy_tools)
     print(f"[tools] {lazy_reason}", file=sys.stderr)
@@ -849,6 +885,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if len(skills):
         register_skill_tool(tools, skills)
     _apply_plugins(args, tools, skills, workspace)
+    _apply_mcp(args, tools, workspace)
     _apply_policy(args, tools)
     tools, lazy_reason = _maybe_lazy(tools, args.lazy_tools)
     print(f"[tools] {lazy_reason}", file=sys.stderr)
@@ -1119,11 +1156,14 @@ def cmd_device(args: argparse.Namespace) -> int:
     session_dir = data_dir(workspace) / "sessions"
     session_dir.mkdir(parents=True, exist_ok=True)
     log_path = session_dir / f"device-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+    from .agentsmd import read as read_agents_md
+
     log = new_session(
         log_path,
         persona=args.persona if args.persona != DEFAULT_PERSONA else dev.DEVICE_PERSONA,
         skills=skills,
         model=getattr(args, "model", None) or args.provider,
+        extra_prompt=read_agents_md(workspace),
     )
     tools = default_tools(workspace)
     if len(skills):
@@ -1144,6 +1184,7 @@ def cmd_device(args: argparse.Namespace) -> int:
         specs.insert(0, str(robot))
     args.plugin = specs
     _apply_plugins(args, tools, skills, workspace)
+    _apply_mcp(args, tools, workspace)
     _apply_policy(args, tools)
 
     agent = Agent(
@@ -1363,6 +1404,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         plugins=[str(_resolve_plugin(spec, Path(args.workspace))) for spec in (args.plugin or [])],
         settings=settings_from_args(args),
         config_path=getattr(args, "config_path", None),
+        mcp=list(getattr(args, "mcp", []) or []),
         host=args.host,
         port=args.port,
         skills_dir=args.skills,
@@ -1401,6 +1443,7 @@ def cmd_tools(args: argparse.Namespace) -> int:
         from .skills import SkillRegistry
 
         _apply_plugins(args, registry, SkillRegistry(), workspace)
+    _apply_mcp(args, registry, workspace)
     # The effect class is the one thing a user should be able to see before
     # handing the model a tool: "read-only" and "already posted something" are
     # not the same power, and until now only the code knew the difference.

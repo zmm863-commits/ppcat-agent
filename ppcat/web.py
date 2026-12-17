@@ -353,6 +353,7 @@ class Hub:
         plugins: list[str] | None = None,
         settings: ModelSettings | None = None,
         config_path: Path | None = None,
+        mcp: list[str] | None = None,
         max_cost: float | None = None,
         price_in: float | None = None,
         price_out: float | None = None,
@@ -379,6 +380,13 @@ class Hub:
         self.lazy_tools = lazy_tools
         self.crossover = crossover
         self.plugin_paths = list(plugins or [])
+        # MCP servers are started once per Hub and their tools attached to every
+        # session's registry: a server per session would spawn N copies of npx.
+        self.mcp_clients: list[Any] = []
+        if mcp:
+            from .mcp import start_all
+
+            self.mcp_clients = start_all(list(mcp), cwd=self.workspaces[0])
         self.commands: dict[str, dict[str, Any]] = {}
         self.persona_suffixes: list[str] = []
         # Composite key "<workspace index>::<session id>": two workspaces can
@@ -569,6 +577,10 @@ class Hub:
             before = set(tools.names())
             load_plugins(self.plugin_paths, ctx)
             keep.extend(sorted(set(tools.names()) - before))
+        if self.mcp_clients:
+            from .mcp import attach
+
+            keep.extend(attach(tools, self.mcp_clients))
         for extra in build_self_extension_tools(self, index):
             tools.add(extra)
             keep.append(extra.name)
@@ -602,7 +614,15 @@ class Hub:
         persona = PERSONA
         if self.persona_suffixes:
             persona += "\n\n" + "\n".join(f"- {line}" for line in self.persona_suffixes)
-        log = new_session(session_dir / f"{session_id}.jsonl", persona=persona, skills=self.skills, model="web")
+        from .agentsmd import read as read_agents_md
+
+        log = new_session(
+            session_dir / f"{session_id}.jsonl",
+            persona=persona,
+            skills=self.skills,
+            model="web",
+            extra_prompt=read_agents_md(ws),
+        )
         key = f"{index}::{session_id}"
         self.sessions[key] = {
             "log": log,
@@ -1431,6 +1451,7 @@ def serve(
     plugins: list[str] | None = None,
     settings: ModelSettings | None = None,
     config_path: Path | str | None = None,
+    mcp: list[str] | None = None,
     max_cost: float | None = None,
     price_in: float | None = None,
     price_out: float | None = None,
@@ -1468,6 +1489,7 @@ def serve(
         plugins=plugins,
         settings=settings,
         config_path=Path(config_path) if config_path else None,
+        mcp=mcp,
         max_cost=max_cost,
         price_in=price_in,
         price_out=price_out,
