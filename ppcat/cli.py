@@ -342,6 +342,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="include this plugin's tools (repeatable)",
     )
     tool_cmd.add_argument(
+        "--mcp", action="append", default=[], metavar="NAME=COMMAND",
+        help="include an MCP server's tools (repeatable)",
+    )
+    tool_cmd.add_argument(
         "--block-dangerous", action="store_true", default=False,
         help="apply the dangerous-command gate to this call too",
     )
@@ -1473,6 +1477,7 @@ def cmd_tool(args: argparse.Namespace) -> int:
     skills = SkillRegistry()
     if getattr(args, "plugin", None):
         _apply_plugins(args, registry, skills, workspace)
+    _apply_mcp(args, registry, workspace)
     _apply_policy(args, registry)
 
     name = args.name

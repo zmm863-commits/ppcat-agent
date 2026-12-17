@@ -26,6 +26,13 @@ MCP 客户端（`--mcp NAME=COMMAND`）、AGENTS.md 注入、工具参数校验�
 记录见 [docs/开发周期-0.8.0-20261217.md](docs/开发周期-0.8.0-20261217.md)。
 未做：MCP HTTP 传输、OTel GenAI 导出（等语义约定定稿）、子 agent。
 
+## 2.46 0.9.0（2026-12-17）MCP Streamable HTTP
+
+`--mcp "name=http(s)://..."` 走 Streamable HTTP（JSON/SSE 响应、会话头、过期重连）、
+`ppcat tool <name> --mcp ...` 可直接试工具，公开服务 DeepWiki 真机验过。
+记录见 [docs/开发周期-0.9.0-20261217.md](docs/开发周期-0.9.0-20261217.md)。
+未做：MCP HTTP 授权（OAuth）、旧 HTTP+SSE、SSE 断流续传、OTel GenAI 导出（等 Stable）。
+
 ## 2.5 外部审计留下的问题
 
 四轮外部审计都已核实并处理，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)

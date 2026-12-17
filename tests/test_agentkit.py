@@ -3166,6 +3166,21 @@ class TestMcpClient(unittest.TestCase):
         self.assertRegex(name, r"^[A-Za-z0-9_-]+$")
         self.assertNotEqual(_tool_name("a", "search"), _tool_name("b", "search"))
 
+    def test_ppcat_tool_can_call_an_mcp_tool_without_a_model(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main([
+                "tool", "mcp_fake_echo", "--mcp", self.spec,
+                "--args", '{"text": "hi"}',
+            ])
+        self.assertEqual(code, 0)
+        self.assertIn("echo: hi", out.getvalue())
+
     def test_the_cli_flag_lists_mcp_tools(self) -> None:
         """`ppcat tools --mcp` 是新手验证「接上了没有」的第一条命令。"""
         from ppcat.cli import main
@@ -3182,6 +3197,210 @@ class TestMcpClient(unittest.TestCase):
 
 
 # --- 11f4. 项目约定（AGENTS.md）与工具参数校验 -----------------------------
+
+
+class _FakeMcpHttp(BaseHTTPRequestHandler):
+    """一个最小的 Streamable HTTP MCP 服务器（JSON + SSE 两种回法都走）。"""
+
+    requests: list = []
+    state: dict = {}
+
+    def log_message(self, *args):  # silence
+        pass
+
+    def _send_json(self, code: int, obj: dict, extra: dict | None = None) -> None:
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_DELETE(self):  # noqa: N802
+        _FakeMcpHttp.requests.append(("DELETE", dict(self.headers), {}))
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", 0))
+        message = json.loads(self.rfile.read(length) or b"{}")
+        _FakeMcpHttp.requests.append(("POST", dict(self.headers), message))
+        method = message.get("method")
+        mid = message.get("id")
+
+        if method == "initialize":
+            params = message.get("params") or {}
+            self._send_json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "protocolVersion": params.get("protocolVersion", "2025-11-25"),
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fake-http", "version": "0.1"},
+                    },
+                },
+                extra={"Mcp-Session-Id": "sess-1"},
+            )
+            return
+        if method == "notifications/initialized":
+            # 通知：202 且没有 body（规范要求）。
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        # 会话过期模拟：带旧 session 的请求回 404，客户端应当重新 initialize 再重试一次。
+        if _FakeMcpHttp.state.get("expire_next"):
+            _FakeMcpHttp.state["expire_next"] = False
+            self._send_json(404, {"error": "session not found"})
+            return
+
+        if method == "tools/list":
+            # 用 SSE 回：先来一条通知，再给真正的响应（客户端必须跳过通知）。
+            note = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {}}
+            result = {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "echo",
+                            "description": "Echo text back.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"text": {"type": "string"}},
+                                "required": ["text"],
+                            },
+                        }
+                    ]
+                },
+            }
+            body = (
+                f"event: message\ndata: {json.dumps(note)}\n\n"
+                f"event: message\ndata: {json.dumps(result)}\n\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if method == "tools/call":
+            params = message.get("params") or {}
+            text = str((params.get("arguments") or {}).get("text") or "")
+            self._send_json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "content": [{"type": "text", "text": "echo: " + text}],
+                        "isError": False,
+                    },
+                },
+            )
+            return
+
+        self._send_json(
+            200,
+            {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no method"}},
+        )
+
+
+class TestMcpHttpClient(unittest.TestCase):
+    """Streamable HTTP 传输：JSON 与 SSE 两种回法、会话头、会话过期重连。"""
+
+    def setUp(self) -> None:
+        _FakeMcpHttp.requests = []
+        _FakeMcpHttp.state = {}
+        self.server = HTTPServer(("127.0.0.1", 0), _FakeMcpHttp)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/mcp"
+
+    def tearDown(self) -> None:
+        from ppcat.mcp import shutdown_all
+
+        shutdown_all()
+
+    def test_http_server_lists_and_runs_tools(self) -> None:
+        from ppcat.mcp import attach, shutdown_all, start_all
+
+        clients = start_all([f"web={self.url}"], cwd=_tmpdir())
+        try:
+            self.assertEqual(len(clients), 1)
+            server = clients[0]
+            self.assertEqual(server.server_info.get("name"), "fake-http")
+            self.assertEqual(server.protocol, "2025-11-25")
+            self.assertEqual([t["name"] for t in server.tools], ["echo"])
+
+            registry = default_tools(_tmpdir())
+            attach(registry, clients)
+            self.assertEqual(registry.effect_of("mcp_web_echo"), "external")
+            result = registry.run(
+                [{"id": "c1", "name": "mcp_web_echo", "arguments": {"text": "hi"}}]
+            )[0]
+            self.assertFalse(result.is_error, result.content)
+            self.assertEqual(result.content, "echo: hi")
+
+            # 规范要求的头：Accept 同时列 json 和 sse；后续请求带 session 与版本。
+            posts = [r for r in _FakeMcpHttp.requests if r[0] == "POST"]
+            for _, headers, _ in posts:
+                lowered = {k.lower(): v for k, v in headers.items()}
+                self.assertIn("application/json", lowered.get("accept", ""))
+                self.assertIn("text/event-stream", lowered.get("accept", ""))
+            later = posts[1:]           # initialize 之后的请求
+            self.assertTrue(later)
+            for _, headers, _ in later:
+                lowered = {k.lower(): v for k, v in headers.items()}
+                self.assertEqual(lowered.get("mcp-session-id"), "sess-1")
+                self.assertEqual(lowered.get("mcp-protocol-version"), "2025-11-25")
+        finally:
+            shutdown_all()
+
+    def test_an_expired_session_is_reinitialized_and_retried_once(self) -> None:
+        from ppcat.mcp import shutdown_all, start_all
+
+        clients = start_all([f"web={self.url}"], cwd=_tmpdir())
+        try:
+            server = clients[0]
+            _FakeMcpHttp.state["expire_next"] = True
+            text, is_error = server.call_tool("echo", {"text": "again"})
+            self.assertEqual(text, "echo: again")
+            self.assertFalse(is_error)
+            initializes = [
+                r for r in _FakeMcpHttp.requests
+                if r[0] == "POST" and (r[2] or {}).get("method") == "initialize"
+            ]
+            self.assertEqual(len(initializes), 2, "404 之后应当重新 initialize 一次再重试")
+        finally:
+            shutdown_all()
+
+    def test_unreachable_http_server_is_reported_and_skipped(self) -> None:
+        from ppcat.mcp import start_all
+
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            clients = start_all(["gone=http://127.0.0.1:1/mcp"], cwd=_tmpdir())
+        self.assertEqual(clients, [])
+        self.assertIn("gone", err.getvalue())
+
+    def test_parse_spec_accepts_a_url(self) -> None:
+        from ppcat.mcp import parse_spec
+
+        name, command = parse_spec(f"web={self.url}")
+        self.assertEqual(name, "web")
+        self.assertEqual(command, self.url)
 
 
 class TestAgentsMd(unittest.TestCase):

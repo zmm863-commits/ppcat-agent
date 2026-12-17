@@ -1,4 +1,4 @@
-"""MCP client over stdio — the community's tool ecosystem, without the SDK.
+"""MCP client (stdio + Streamable HTTP) — the community's tool ecosystem, without the SDK.
 
 Why a client and not a server: tools are where the ecosystem now invests. The
 Model Context Protocol (README: the open spec at modelcontextprotocol.io, current
@@ -7,7 +7,16 @@ tool reach every agent": filesystem, search, databases, browsers, GitHub, issue
 trackers — each is an MCP server you launch as a subprocess and talk to over
 stdin/stdout.
 
-This module is a deliberately small client for the stdio transport:
+It speaks both transports the spec defines as current (2025-11-25):
+
+  stdio  (below) — the server is our subprocess, messages are newline-delimited
+  Streamable HTTP — the server is an endpoint URL; every JSON-RPC message is a
+                   POST; responses come back as JSON or as an SSE stream;
+                   stateful servers hand out an `Mcp-Session-Id` at initialize
+                   which the client must echo, and a 404 means the session
+                   expired (start a new one, per spec)
+
+The stdio part:
 
     the client launches the server as a subprocess
     messages are JSON-RPC 2.0, one per line, no embedded newlines (UTF-8)
@@ -25,8 +34,9 @@ What this client deliberately does NOT do:
   * it does not implement `sampling` / `roots` / `elicitation` (server-initiated
     callbacks into the client). Requests from the server are ignored, which is
     legal: those capabilities are optional and we do not advertise them.
-  * it does not implement the Streamable HTTP transport (some servers only offer
-    HTTP; those need a stdio bridge, or a later transport).
+  * it does not implement the deprecated HTTP+SSE (2024-11-05) transport, nor
+    SSE stream resumption (`Last-Event-ID` reconnects): an SSE response stream
+    is read until the response for our request arrives.
   * it does not trust a server's tools with anything special: every MCP tool is
     registered as `external` (it reaches outside this process) and obeys the
     same approval / deny policy as any other tool.
@@ -45,6 +55,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,9 +80,17 @@ class McpError(Exception):
     """A protocol- or transport-level failure talking to an MCP server."""
 
 
+class _SessionExpired(McpError):
+    """HTTP 404 on a request carrying an Mcp-Session-Id: the session is gone.
+
+    Internal signal only — `_request_http` catches it, starts a new session per
+    spec, and retries once. It never escapes to callers as this type.
+    """
+
+
 @dataclass
 class McpServer:
-    """One MCP server: a subprocess + the tools it advertised."""
+    """One MCP server: a subprocess (stdio) or an endpoint URL (Streamable HTTP)."""
 
     name: str
     command: str
@@ -80,16 +100,27 @@ class McpServer:
     tools: list[dict[str, Any]] = field(default_factory=list)
     protocol: str = ""
     server_info: dict[str, Any] = field(default_factory=dict)
+    # Non-empty means Streamable HTTP. A command that is an http(s) URL is taken
+    # as the endpoint; `--mcp "fetch=http://127.0.0.1:8080/mcp"` is all it takes.
+    url: str = ""
 
     _proc: subprocess.Popen | None = field(default=None, init=False, repr=False)
     _responses: "queue.Queue[dict[str, Any]]" = field(default_factory=queue.Queue, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _id: int = field(default=0, init=False, repr=False)
     _stderr_tail: str = field(default="", init=False, repr=False)
+    _session_id: str = field(default="", init=False, repr=False)
+    _http: bool = field(default=False, init=False, repr=False)
+    _initialized: bool = field(default=False, init=False, repr=False)
 
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:
+        self._http = bool(self.url) or str(self.command).lower().startswith(("http://", "https://"))
+        if self._http:
+            self.url = self.url or self.command
+            self._handshake()
+            return
         argv = _split_command(self.command)
         if not argv:
             raise McpError("empty command")
@@ -119,6 +150,22 @@ class McpServer:
         self._handshake()
 
     def close(self) -> None:
+        if self._http:
+            # Best effort: terminate a stateful session. 405 just means the
+            # server does not do that; nothing for us to clean up either way.
+            if self._session_id:
+                try:
+                    request = urllib.request.Request(
+                        self.url,
+                        method="DELETE",
+                        headers={"Mcp-Session-Id": self._session_id},
+                    )
+                    urllib.request.urlopen(request, timeout=5).close()
+                except Exception:  # noqa: BLE001 - closing must never raise
+                    pass
+                self._session_id = ""
+            self._initialized = False
+            return
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -143,6 +190,8 @@ class McpServer:
                 pass
 
     def alive(self) -> bool:
+        if self._http:
+            return self._initialized
         return self._proc is not None and self._proc.poll() is None
 
     def _pump_stdout(self) -> None:
@@ -194,9 +243,14 @@ class McpServer:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             message["params"] = params
+        if self._http:
+            self._http_post(message, expect_response=False)
+            return
         self._send(message)
 
     def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._http:
+            return self._request_http(method, params)
         with self._lock:
             self._id += 1
             request_id = self._id
@@ -227,6 +281,152 @@ class McpServer:
                 result = message.get("result")
                 return result if isinstance(result, dict) else {}
 
+    # -- Streamable HTTP transport ----------------------------------------
+
+    def _http_post(self, message: dict[str, Any], expect_response: bool) -> dict[str, Any]:
+        """POST one JSON-RPC message to the endpoint.
+
+        Headers follow the spec: `Accept` lists both response types, the session
+        id (once the server gave us one) is echoed on every later request, and
+        `MCP-Protocol-Version` is sent once a version has been negotiated.
+        """
+        body = json.dumps(message, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if self.protocol and self._initialized:
+            headers["MCP-Protocol-Version"] = self.protocol
+        request = urllib.request.Request(
+            self.url,
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=self.timeout)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:400]
+            if exc.code == 404 and self._session_id:
+                # The server dropped our session: start a new one (we may not be
+                # inside initialize ourselves; the caller decides whether to retry).
+                raise _SessionExpired(f"session expired at {self.url}: {detail}")
+            raise McpError(f"HTTP {exc.code} from {self.url}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise McpError(f"cannot reach {self.url}: {exc}") from exc
+
+        with response:
+            session = response.headers.get("Mcp-Session-Id")
+            if session:
+                self._session_id = session.strip()
+            if not expect_response:
+                response.read()
+                return {}
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" in content_type:
+                return self._read_sse(response, message.get("id"))
+            raw = response.read()
+        return self._unwrap(raw, message.get("id"), message.get("method"))
+
+    def _read_sse(self, response: Any, want_id: Any) -> dict[str, Any]:
+        """Read an SSE response stream until the reply to our request arrives.
+
+        The stream may carry server notifications and requests before the
+        response; those are skipped (same rule as stdio: we advertise no
+        server-initiated capabilities). Each event is `data:` lines terminated
+        by a blank line.
+        """
+        method_hint = ""
+        data_lines: list[str] = []
+        for raw in response:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+                continue
+            if line.strip() != "":
+                # event:, id:, retry: — only `data:` matters for a single reply.
+                continue
+            if not data_lines:
+                continue
+            payload = "\n".join(data_lines)
+            data_lines = []
+            try:
+                message = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("id") == want_id and (
+                "result" in message or "error" in message
+            ):
+                return self._result_of(message, method_hint or "request")
+        # A data block at EOF without its trailing blank line.
+        if data_lines:
+            try:
+                message = json.loads("\n".join(data_lines))
+            except ValueError:
+                message = None
+            if isinstance(message, dict) and message.get("id") == want_id and (
+                "result" in message or "error" in message
+            ):
+                return self._result_of(message, method_hint or "request")
+        raise McpError(
+            f"SSE stream from {self.url} ended without a response for id {want_id!r}"
+        )
+
+    def _unwrap(self, raw: bytes, want_id: Any, method: Any) -> dict[str, Any]:
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            raise McpError(f"empty response from {self.url} for {method}")
+        try:
+            message = json.loads(text)
+        except ValueError as exc:
+            raise McpError(f"non-JSON response from {self.url}: {text[:200]}") from exc
+        if isinstance(message, list):
+            message = next(
+                (m for m in message if isinstance(m, dict) and m.get("id") == want_id),
+                None,
+            )
+        if not isinstance(message, dict):
+            raise McpError(f"unexpected response from {self.url}: {text[:200]}")
+        if "error" in message:
+            error = message.get("error") or {}
+            raise McpError(
+                f"{method}: server error {error.get('code')}: {error.get('message')}"
+            )
+        result = message.get("result")
+        return result if isinstance(result, dict) else {}
+
+    def _result_of(self, message: dict[str, Any], method: str) -> dict[str, Any]:
+        if "error" in message:
+            error = message.get("error") or {}
+            raise McpError(f"{method}: server error {error.get('code')}: {error.get('message')}")
+        result = message.get("result")
+        return result if isinstance(result, dict) else {}
+
+    def _request_http(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self._lock:
+            self._id += 1
+            message = {
+                "jsonrpc": "2.0",
+                "id": self._id,
+                "method": method,
+                "params": params or {},
+            }
+            try:
+                return self._http_post(message, expect_response=True)
+            except _SessionExpired as exc:
+                if method == "initialize":
+                    raise McpError(str(exc)) from exc
+                # Spec: on 404 for a request carrying a session id, start a new
+                # session with a fresh initialize, then retry the request once.
+                self._session_id = ""
+                self._initialized = False
+                self._handshake()
+                self._id += 1
+                message["id"] = self._id
+                return self._http_post(message, expect_response=True)
+
     def _handshake(self) -> None:
         result = self._request(
             "initialize",
@@ -236,8 +436,10 @@ class McpServer:
                 "clientInfo": CLIENT_INFO,
             },
         )
-        self.protocol = str(result.get("protocolVersion") or "")
+        # Follow the version the server negotiated; without it, keep the one we asked for.
+        self.protocol = str(result.get("protocolVersion") or PROTOCOL_VERSION)
         self.server_info = result.get("serverInfo") or {}
+        self._initialized = True
         self._notify("notifications/initialized")
 
     # -- discovery / execution --------------------------------------------
@@ -359,8 +561,13 @@ def start_all(specs: list[str] | None, cwd: Path | None = None) -> list[McpServe
         except McpError as exc:
             print(f"[mcp] {raw}: {exc}", file=sys.stderr)
             continue
+        is_url = command.lower().startswith(("http://", "https://"))
         server = McpServer(
-            name=name, command=command, cwd=cwd, timeout=_client_specs_timeout()
+            name=name,
+            command="" if is_url else command,
+            url=command if is_url else "",
+            cwd=cwd,
+            timeout=_client_specs_timeout(),
         )
         try:
             server.start()
