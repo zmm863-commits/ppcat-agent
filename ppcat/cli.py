@@ -224,12 +224,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="start a new session")
     run.add_argument("message", nargs="+")
+    run.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON object with the result at the end (no streamed text)",
+    )
     common(run)
 
     resume = sub.add_parser("resume", help="continue a session from its log, optionally with a new instruction")
-    resume.add_argument("log")
+    resume.add_argument("log", nargs="?", default=None, help="session log to continue (or use --last)")
     resume.add_argument("message", nargs="*", help="new instruction (omit to only re-run pending tool calls)")
+    resume.add_argument(
+        "--last",
+        action="store_true",
+        help="continue the newest session in this workspace (no path needed)",
+    )
+    resume.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON object with the result at the end (no streamed text)",
+    )
     common(resume)
+
+    commands_cmd = sub.add_parser(
+        "commands",
+        help="list custom prompt commands (.ppcat/commands/<name>.md)",
+    )
+    commands_cmd.add_argument("--workspace", default=".", help="workspace root")
 
     replay = sub.add_parser("replay", help="render a session log")
     replay.add_argument("log")
@@ -632,7 +653,8 @@ def _load_skills(args: argparse.Namespace) -> SkillRegistry:
     return skills
 
 
-LAZY_TOOL_CROSSOVER = 8
+# 内置工具现在 8 个；阈值要高于它，否则开箱即用就进按需模式（多一次往返）。
+LAZY_TOOL_CROSSOVER = 12
 
 
 def _maybe_lazy(tools, mode: str) -> tuple[object, str]:
@@ -763,6 +785,37 @@ def _wire_cancel() -> CancelToken:
     return cancel
 
 
+def _result_payload(result, log_path) -> dict:
+    """The --json answer: the same facts as _summarize, plus the text."""
+    return {
+        "ok": result.stop_reason not in ("error",),
+        "text": result.text,
+        "stop_reason": result.stop_reason,
+        "steps": result.steps,
+        "tool_calls": result.tool_calls,
+        "prompt_tokens": result.prompt_tokens,
+        "completion_tokens": result.completion_tokens,
+        "cost_usd": round(getattr(result, "cost_usd", 0.0), 6),
+        "log": str(log_path),
+    }
+
+
+def cmd_commands(args: argparse.Namespace) -> int:
+    """List custom prompt commands in the workspace (.ppcat/commands/*.md)."""
+    from .commands import describe
+
+    workspace = Path(getattr(args, "workspace", ".") or ".").resolve()
+    lines = describe(workspace)
+    if not lines:
+        print(
+            "没有自定义命令。在 .ppcat/commands/<名字>.md 写一个 prompt 模板，"
+            "正文里用 $ARGUMENTS 接收参数。"
+        )
+        return 0
+    print("\n".join(lines))
+    return 0
+
+
 def _summarize(result, started: float) -> None:
     secs = time.monotonic() - started
     # A scripted provider reports no usage, and "$0.0000" there reads like a
@@ -849,7 +902,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         token_limit=args.token_limit,
         cancel=_wire_cancel(),
-        on_event=_make_sink(args.quiet),
+        on_event=_make_sink(args.quiet or bool(getattr(args, "json", False))),
         auto_summarize=args.auto_summarize is not False,
         check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
         rerun_unknown=getattr(args, "rerun_unknown", False),
@@ -863,10 +916,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - the shell reports, the kernel decides
         print(f"\n[error] {type(exc).__name__}: {exc}", file=sys.stderr)
         print(f"[log] {log_path}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}", "log": str(log_path)}, ensure_ascii=False))
         return 1
     finally:
         log.close()
     _summarize(result, started)
+    if getattr(args, "json", False):
+        print(json.dumps(_result_payload(result, log_path), ensure_ascii=False))
     ok = _report_changes(args, workspace, result)
     return 0 if ok else 3
 
@@ -874,7 +931,30 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_resume(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
     skills = _load_skills(args)
-    log_path = Path(args.log)
+    if getattr(args, "last", False):
+        from .plat import data_dir
+
+        session_dir = data_dir(workspace) / "sessions"
+        logs = (
+            sorted(session_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+            if session_dir.is_dir()
+            else []
+        )
+        if not logs:
+            print(f"[error] 没有可以继续的会话（{session_dir}）", file=sys.stderr)
+            return 1
+        log_path = logs[-1]
+        if args.log:
+            # `resume --last "text"`: argparse put the instruction in `log`.
+            args.message = [args.log] + list(args.message or [])
+    else:
+        if not args.log:
+            print(
+                "[error] 需要会话日志路径，或用 --last 继续本工作区最近的会话",
+                file=sys.stderr,
+            )
+            return 2
+        log_path = Path(args.log)
     try:
         log = SessionLog.load(log_path)
     except LogError as exc:
@@ -900,7 +980,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         token_limit=args.token_limit,
         cancel=_wire_cancel(),
-        on_event=_make_sink(args.quiet),
+        on_event=_make_sink(args.quiet or bool(getattr(args, "json", False))),
         auto_summarize=args.auto_summarize is not False,
         check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
         rerun_unknown=getattr(args, "rerun_unknown", False),
@@ -916,6 +996,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         log.close()
     print(f"\n[resumed from] {log_path}", file=sys.stderr)
     _summarize(result, started)
+    if getattr(args, "json", False):
+        print(json.dumps(_result_payload(result, log_path), ensure_ascii=False))
     return 0
 
 
@@ -1661,6 +1743,7 @@ def main(argv: list[str] | None = None) -> int:
         "device": cmd_device,
         "tools": cmd_tools,
         "skills": cmd_skills,
+        "commands": cmd_commands,
         "tool": cmd_tool,
         "doctor": cmd_doctor,
         "init": cmd_init,

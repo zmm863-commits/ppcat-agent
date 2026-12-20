@@ -10,7 +10,7 @@
 
 ## 它现在是什么
 
-内核四文件（事件/日志/循环/预算）**1,757 行**，整个包 **13,168 行**（`find ppcat -name '*.py' | xargs wc -l` 可复现），**只用 Python 标准库**，Python 3.9 起。
+内核四文件（事件/日志/循环/预算）**1,768 行**，整个包 **13,168 行**（`find ppcat -name '*.py' | xargs wc -l` 可复现），**只用 Python 标准库**，Python 3.9 起。
 
 | 已经有 | 还没有（等你来加） |
 |---|---|
@@ -24,7 +24,10 @@
 | 外部副作用账本：续跑不重复打出去，未闭合的窗口如实报未知 | 沙箱（现在插件与 agent 同权限，只能靠审） |
 | 装插件前能审：`permissions` 翻成人话、`ctx.add_tool` 登记用具名列出、出进程的动作点名 | 真正的隔离（bwrap/容器，跨平台分叉大） |
 | 任务总账：每轮成本落进日志；`--max-cost` 或 `ppcat.toml` 的 `max_cost` 到点就停（CLI 和 Web 都吃） | 知识回流（执行产出的结论回到 skills） |
-| 关键词检索（示例插件：几千个文件里找东西） | 识别固件自动切换（要手动烧 bin） |
+| 内置只读搜索：`glob`（按路径找文件）与 `grep`（正则搜内容，带上下文/大小写/include） | 识别固件自动切换（要手动烧 bin） |
+| `todo_write`：多步任务先列清单，清单留在对话记录里 | |
+| 自定义提示词命令：`.ppcat/commands/<名字>.md`，`/名字 参数` 展开后发给模型 | |
+| `ppcat run --json` 输出结构化结果；`ppcat resume --last` 续最近一个会话 | |
 | 改完一条命令提交（`ppcat commit`） | 发布到 PyPI |
 | 设备模式：相机触发 + 会说会转头（`ppcat device`） | |
 | 接 XR-ESP32S3 视觉模块：板端识别（人脸/颜色/二维码）直接进提示词、车体能走能转（`ppcat/xr.py`） | |
@@ -76,7 +79,8 @@ ppcat replay <会话文件>        # 逐条看它每一步做了什么
 
 - Python **3.9 起**（不是 3.11）
 - Windows 可用，但 `bash` 工具走 `cmd.exe`：`grep`/`sed`/`find` 不存在，
-  system prompt 会自动带上这条提醒。要 Unix 工具请用 WSL
+  system prompt 会自动带上这条提醒。要 Unix 工具请用 WSL。
+  文件搜索不用靠 shell：内置 `glob` / `grep` 是纯 Python，两个平台一个样
 - 树莓派、Android/Termux、Windows、内网离线机器、没有 pip 的容器
 - `ppcat doctor` 一条命令告诉你这台机器能跑什么
 
@@ -108,6 +112,8 @@ ppcat run "..." --deny-tool bash        # 这个工具彻底不许用
 ppcat run "..." --block-dangerous       # 拦常见删除/格式化拼写（rm -rf、rd /s、Remove-Item -r …）
 ppcat run "..." --trust-config          # 允许上级目录的配置执行 check / env_file / skills
 ppcat run "..." --confirm-tool edit     # 用之前问一声（终端里是 [y/N]，浏览器里是弹窗）
+ppcat run "..." --json                  # 结束时打印一个 JSON 对象（text/stop_reason/steps/cost/log），不流式输出
+ppcat resume --last "继续"               # 续本工作区最近一个会话（不用手抄日志路径）
 ```
 
 **给 agent 改代码时，建议再加两个开关**：
@@ -322,6 +328,23 @@ ppcat web --host 0.0.0.0 --token 你的口令
 ppcat 在**创建会话时**把它注入系统提示；改它只影响下一个会话（旧会话的提示词是当时的事实）。
 嫌约定太长就拆成 skills（按需加载，不占每次请求）。
 
+### 改法 0.5：写一条自定义命令（不写代码）
+
+在 `.ppcat/commands/<名字>.md` 写一个提示词模板；运行 `ppcat run "/名字 参数"` 时，
+`$ARGUMENTS` 会替换成参数、`$1`…`$9` 是空白分隔的词，展开后的内容作为用户消息发给模型
+（写入日志时还记了 `command` 字段）。它只是文本——**不会**执行任何代码；
+要直接执行的命令请写插件（`ctx.add_command`）。
+
+```markdown
+---
+description: 审查一段改动
+argument-hint: <path or pattern>
+---
+先看 correctness 再看风格。只报发现的问题，不要总结。目标：$ARGUMENTS
+```
+
+`ppcat commands` 列出当前工作区的自定义命令。
+
 ### 改法 1：改配置（不写代码）
 
 打开 `ppcat.toml`：
@@ -485,7 +508,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：446 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：459 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -542,7 +565,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          446 个测试
+tests/          459 个测试
 bench/          性能基准
 ```
 

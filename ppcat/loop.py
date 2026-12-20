@@ -310,8 +310,19 @@ class Agent:
         # of that conversation before the first model call.
         self.cancel.reset()
         self._check_budget_once()
+        command_name: str | None = None
         if message is not None and message.strip():
-            self.log.append(USER_MESSAGE, {"text": message.strip()}, durable=True)
+            # `.ppcat/commands/<name>.md` prompt templates: /name args expands
+            # before the message is recorded, so the log holds what the model
+            # saw, plus which command produced it.
+            from .commands import expand as expand_command
+
+            message, command_name = expand_command(self._workspace(), message)
+        if message is not None and message.strip():
+            data = {"text": message.strip()}
+            if command_name:
+                data["command"] = command_name
+            self.log.append(USER_MESSAGE, data, durable=True)
 
         prompt_tokens = 0
         completion_tokens = 0

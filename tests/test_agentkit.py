@@ -1032,7 +1032,9 @@ class TestSummaryCompaction(unittest.TestCase):
             provider=MockProvider([Turn(text="first"), Turn(text="second")]),
             tools=default_tools(_tmpdir()),
             log=log,
-            token_limit=1400,  # tool schemas take a fixed slice of any real budget
+            token_limit=2200,  # tool schemas take a fixed slice of any real budget
+            # (raised from 1400 when the fixed tool set grew from 5 to 8 built-ins:
+            # the point is "no second summary for the same history", not the number)
             summarizer=summarizer,
         )
         agent.run(None)
@@ -1540,7 +1542,7 @@ class TestLazyTools(unittest.TestCase):
         small = default_tools(_tmpdir())
         _, reason = _maybe_lazy(small, "auto")
         self.assertIn("更便宜", reason)
-        self.assertEqual(len(small.schema()), 5)  # bash, read, write, edit, list
+        self.assertEqual(len(small.schema()), 8)  # bash/read/write/edit/list + glob/grep/todo_write
 
         big = ToolRegistry()
         for i in range(12):
@@ -3013,6 +3015,200 @@ class TestDangerousPatterns(unittest.TestCase):
             ToolCall(id="x", name="my_shell", arguments={"command": "rm -rf /"})
         )
         self.assertFalse(verdict.allowed)
+
+
+# --- 11f2b. 成熟 agent 的常规能力：grep/glob、todo、自定义命令、JSON 输出、延续最近会话 ---
+
+
+class TestGrepGlobTools(unittest.TestCase):
+    """grep/glob 是搜索类工具，不该让模型靠猜文件名或拼 shell。
+
+    尤其 Windows 的 cmd.exe 没有 grep；把搜索做成只读工具后，跨平台一个样。
+    """
+
+    def setUp(self) -> None:
+        root = _tmpdir()
+        (root / "src").mkdir()
+        (root / "src" / "app.py").write_text(
+            "def hello():\n    return 'hi'\n\nprint(hello())\n", encoding="utf-8"
+        )
+        (root / "docs").mkdir()
+        (root / "docs" / "note.md").write_text("# Note\nHello world\nsecond line\n", encoding="utf-8")
+        (root / "node_modules" / "x").mkdir(parents=True)
+        (root / "node_modules" / "x" / "a.js").write_text("hello from deps\n", encoding="utf-8")
+        (root / ".git").mkdir()
+        (root / ".git" / "config").write_text("hello from git\n", encoding="utf-8")
+        (root / "blob.bin").write_bytes(b"\x00hello\x01\x02")
+        self.root = root
+        self.tools = default_tools(root)
+
+    def _call(self, name: str, **args) -> str:
+        result = self.tools.run([{"id": "c", "name": name, "arguments": args}])[0]
+        return ("ERR:" if result.is_error else "") + result.content
+
+    def test_glob_matches_files_and_skips_dependency_dumps(self) -> None:
+        self.assertEqual(self._call("glob", pattern="**/*.py"), "src/app.py")
+        self.assertIn("docs/note.md", self._call("glob", pattern="**/*.md"))
+        self.assertEqual(self._call("glob", pattern="**/*.js"), "no files match",
+                         "node_modules 里的不该出现在结果里")
+
+    def test_glob_rejects_traversal(self) -> None:
+        out = self._call("glob", pattern="../*.py")
+        self.assertTrue(out.startswith("ERR:"), out)
+        self.assertIn("relative", out)
+
+    def test_grep_finds_matches_with_line_numbers_and_include(self) -> None:
+        out = self._call("grep", pattern="hello", include="*.py")
+        self.assertIn("src/app.py:1: def hello():", out)
+        self.assertNotIn("node_modules", out)
+        self.assertNotIn("blob.bin", out, "二进制文件要被跳过")
+        self.assertNotIn(".git", out)
+
+    def test_grep_context_and_invalid_regex(self) -> None:
+        out = self._call("grep", pattern="Hello", path="docs", ignore_case=True, context=1)
+        self.assertIn("docs/note.md:2- Hello world".replace("2-", "2:"), out)
+        self.assertIn("docs/note.md-1- # Note", out)
+        bad = self._call("grep", pattern="([")
+        self.assertTrue(bad.startswith("ERR:"), bad)
+        self.assertIn("bad regular expression", bad)
+
+    def test_grep_and_glob_are_read_only_effect(self) -> None:
+        for name in ("grep", "glob"):
+            self.assertEqual(self.tools.effect_of(name), "none")
+
+
+class TestTodoWriteTool(unittest.TestCase):
+    def test_todo_write_echoes_the_list_with_progress(self) -> None:
+        tools = default_tools(_tmpdir())
+        result = tools.run([
+            {"id": "c", "name": "todo_write", "arguments": {"items": [
+                {"content": "读代码", "status": "completed"},
+                {"content": "改实现", "status": "in_progress"},
+                {"content": "跑测试", "status": "pending"},
+            ]}}
+        ])[0]
+        self.assertFalse(result.is_error, result.content)
+        self.assertIn("[x] 读代码", result.content)
+        self.assertIn("[>] 改实现", result.content)
+        self.assertIn("[ ] 跑测试", result.content)
+        self.assertIn("1/3 done", result.content)
+        self.assertEqual(tools.effect_of("todo_write"), "none")
+
+    def test_todo_write_rejects_an_unknown_status(self) -> None:
+        tools = default_tools(_tmpdir())
+        result = tools.run([
+            {"id": "c", "name": "todo_write", "arguments": {"items": [
+                {"content": "x", "status": "done"}
+            ]}}
+        ])[0]
+        self.assertTrue(result.is_error)
+        self.assertIn("pending", result.content)
+
+
+class TestCustomCommands(unittest.TestCase):
+    """`.ppcat/commands/<name>.md`：数据形态的提示词模板，不是可执行脚本。"""
+
+    def setUp(self) -> None:
+        self.ws = _tmpdir()
+        d = self.ws / ".ppcat" / "commands"
+        d.mkdir(parents=True)
+        (d / "review.md").write_text(
+            "---\ndescription: 审查改动\nargument-hint: <path>\n---\n"
+            "Review $ARGUMENTS carefully, start with $1 only.\n",
+            encoding="utf-8",
+        )
+        (d / "plain.md").write_text("Say hi.\n", encoding="utf-8")
+
+    def test_expand_replaces_arguments_and_keeps_unknown_slashes(self) -> None:
+        from ppcat.commands import expand
+
+        text, name = expand(self.ws, "/review src/app.py")
+        self.assertEqual(name, "review")
+        self.assertIn("Review src/app.py carefully, start with src/app.py only.", text)
+
+        same, name = expand(self.ws, "/not-a-command foo")
+        self.assertEqual((same, name), ("/not-a-command foo", None))
+        self.assertEqual(expand(self.ws, "plain text")[1], None)
+
+    def test_agent_run_records_the_expanded_message_and_the_command_name(self) -> None:
+        # 命令按工作区找；工作区从日志位置推出来（.ppcat/sessions 的上一级），
+        # 所以日志放在真实位置才是真实路径。
+        sessions = self.ws / ".ppcat" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        log = new_session(sessions / "s.jsonl", persona="p", model="t")
+        agent = Agent(
+            provider=MockProvider([Turn(text="done")]),
+            tools=default_tools(self.ws),
+            log=log,
+        )
+        agent.run("/review src/app.py")
+        user = [e for e in log.events if e.kind == USER_MESSAGE][-1]
+        self.assertEqual(user.data.get("command"), "review")
+        self.assertIn("start with src/app.py only", user.data["text"])
+        self.assertNotIn("/review", user.data["text"], "发给模型的是展开后的内容")
+        log.close()
+
+    def test_cli_lists_commands(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["commands", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("/review", text)
+        self.assertIn("审查改动", text)
+        self.assertIn("/plain", text)
+
+
+class TestJsonOutputAndResumeLast(unittest.TestCase):
+    def _run(self, argv: list[str], cwd: Path) -> tuple[int, str]:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main(argv)
+        return code, out.getvalue()
+
+    def test_json_output_is_one_parseable_object(self) -> None:
+        ws = _tmpdir()
+        (ws / "a.txt").write_text("hi", encoding="utf-8")
+        code, out = self._run(
+            ["run", "看看工作区", "--provider", "demo", "--workspace", str(ws), "--json"], ws
+        )
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["stop_reason"], "stop")
+        self.assertIsInstance(data["text"], str)
+        self.assertGreaterEqual(data["steps"], 1)
+        self.assertTrue(Path(data["log"]).is_file())
+        self.assertNotIn("[stop=", out, "--json 时 stdout 只应有那一个对象")
+
+    def test_resume_last_continues_the_newest_session(self) -> None:
+        ws = _tmpdir()
+        (ws / "a.txt").write_text("hi", encoding="utf-8")
+        code, _ = self._run(["run", "看第一眼", "--provider", "demo", "--workspace", str(ws)], ws)
+        self.assertEqual(code, 0)
+        code, _ = self._run(
+            ["resume", "--last", "再看一眼", "--provider", "demo", "--workspace", str(ws)], ws
+        )
+        self.assertEqual(code, 0)
+        logs = sorted((ws / ".ppcat" / "sessions").glob("*.jsonl"))
+        self.assertEqual(len(logs), 1, "--last 应该续跑同一份日志，而不是新开一个")
+        lines = [json.loads(l) for l in logs[0].read_text(encoding="utf-8").splitlines() if l.strip()]
+        user_texts = [e["data"]["text"] for e in lines if e["kind"] == "user.message"]
+        self.assertIn("看第一眼", user_texts)
+        self.assertIn("再看一眼", user_texts)
+
+    def test_resume_without_a_log_or_last_is_a_usage_error(self) -> None:
+        code, _ = self._run(["resume", "--provider", "demo", "--workspace", str(_tmpdir())], _tmpdir())
+        self.assertEqual(code, 2)
 
 
 # --- 11f3. MCP：接上社区的工具生态 -----------------------------------------
@@ -4540,6 +4736,7 @@ class TestPluginConflicts(unittest.TestCase):
             frozenset(
                 {
                     "bash", "read_file", "write_file", "edit", "list_dir",
+                    "glob", "grep", "todo_write",
                     "load_tools", "load_skill", "make_plugin", "list_plugins",
                 }
             ),

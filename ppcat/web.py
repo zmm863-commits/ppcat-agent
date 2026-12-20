@@ -347,7 +347,7 @@ class Hub:
         token_limit: int = 12_000,
         max_steps: int = 12,
         lazy_tools: str = "auto",
-        crossover: int = 8,
+        crossover: int = 12,   # 8 -> 12: 内置工具已有 8 个，阈值要高于它们 keep resident
         token: str | None = None,
         model_label: str = "demo",
         plugins: list[str] | None = None,
@@ -1445,7 +1445,7 @@ def serve(
     provider_factory: Any = None,
     token_limit: int = 12_000,
     lazy_tools: str = "auto",
-    crossover: int = 8,
+    crossover: int = 12,
     token: str | None = None,
     model_label: str = "demo",
     plugins: list[str] | None = None,

@@ -257,6 +257,9 @@ RESERVED_CORE_NAMES = frozenset(
         "write_file",
         "edit",
         "list_dir",
+        "glob",
+        "grep",
+        "todo_write",
         "load_tools",
         "load_skill",
         "make_plugin",
@@ -768,6 +771,88 @@ def default_tools(
             fn=lambda path=".": _list(root, path),
         )
     )
+
+    # grep/glob are built in rather than left to `bash` on purpose: a coding
+    # agent on Windows cmd has no grep, and a shell pipeline gets shell quoting
+    # wrong on paths with spaces. Both are read-only.
+    registry.add(
+        Tool(
+            name="glob",
+            description=(
+                "Find files by path pattern, e.g. '**/*.py' or 'docs/*.md'. Returns paths "
+                "relative to the workspace root, sorted. Use this instead of guessing file "
+                "names; use grep to search contents. Skips hidden directories."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "glob pattern, ** allowed, relative to path"},
+                    "path": {"type": "string", "description": "directory to search under, default workspace root"},
+                },
+                "required": ["pattern"],
+            },
+            fn=lambda pattern, path=".": _glob(root, pattern, path),
+        )
+    )
+
+    registry.add(
+        Tool(
+            name="grep",
+            description=(
+                "Search file contents with a regular expression. Returns matching lines as "
+                "'path:line: text' with optional context; skips binary files and hidden/"
+                "dependency directories (.git, node_modules, __pycache__, .ppcat)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Python regular expression"},
+                    "path": {"type": "string", "description": "file or directory under the workspace, default '.'"},
+                    "include": {"type": "string", "description": "only files whose name/path matches this glob, e.g. '*.py'"},
+                    "ignore_case": {"type": "boolean", "description": "case-insensitive match"},
+                    "context": {"type": "integer", "description": "lines of context before/after each match (0-5, default 0)"},
+                    "max_results": {"type": "integer", "description": "stop after N matching lines (default 60, max 200)"},
+                },
+                "required": ["pattern"],
+            },
+            fn=lambda pattern, path=".", include="", ignore_case=False, context=0, max_results=60: _grep(
+                root, pattern, path, include, ignore_case, context, max_results
+            ),
+        )
+    )
+
+    registry.add(
+        Tool(
+            name="todo_write",
+            description=(
+                "Replace the task's todo list with the given items. Use for multi-step work: "
+                "keep exactly one item in_progress, mark items completed as you finish them, "
+                "and resend the full list on each update. The list is shown back to you so "
+                "you can see progress; it is part of the session transcript."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string", "description": "what to do, short"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "completed"],
+                                },
+                            },
+                            "required": ["content", "status"],
+                        },
+                    }
+                },
+                "required": ["items"],
+            },
+            fn=lambda items: _todo_write(items),
+        )
+    )
     if lazy:
         for name in registry.names():
             registry._tools[name].mounted = name in core
@@ -882,6 +967,165 @@ def _edit(root: Path, path: str, old_string: str, new_string: str, replace_all: 
     replacements = count if replace_all else 1
     target.write_text(text.replace(old_string, new_string, -1 if replace_all else 1), encoding="utf-8")
     return f"edited {target.relative_to(root)}: {replacements} replacement(s)"
+
+
+# Directories no coding agent wants scanned: they are dependency dumps or
+# hidden state, and matching a minified bundle is never the answer.
+_GREP_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".ppcat", ".agentkit",
+                   ".venv", "venv", ".pytest_cache", ".mypy_cache"}
+_GLOB_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".ppcat", ".agentkit"}
+_GREP_MAX_BYTES = 2 * 1024 * 1024   # a source file bigger than this is not a file to grep
+
+
+def _iter_files(base: Path, skip_dirs: set[str]):
+    """Yield files under `base`, pruning the noisy directories by name."""
+    import os as _os
+
+    if base.is_file():
+        yield base
+        return
+    for dirpath, dirnames, filenames in _os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            path = Path(dirpath) / name
+            if path.is_file():
+                yield path
+
+
+def _glob(root: Path, pattern: str, path: str = ".") -> str:
+    pattern = str(pattern or "").strip()
+    if not pattern:
+        raise ValueError("pattern must not be empty")
+    if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+        raise ValueError("pattern must be relative to the workspace and must not contain '..'")
+    base = _resolve_inside(root, path)
+    if not base.is_dir():
+        raise NotADirectoryError(f"not a directory: {path}")
+    matches: list[str] = []
+    # Path.glob handles `**`; each candidate is filtered again so a hidden
+    # directory (or a dependency dump) does not leak into the list.
+    for candidate in base.glob(pattern):
+        try:
+            rel = candidate.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in _GLOB_SKIP_DIRS for part in rel.parts):
+            continue
+        if not candidate.is_file():
+            continue
+        matches.append(rel.as_posix())
+        if len(matches) >= 300:
+            break
+    if len(matches) >= 300:
+        return "\n".join(sorted(set(matches))[:300]) + "\n…(stopped at 300 matches; narrow the pattern)"
+    return "\n".join(sorted(set(matches))) or "no files match"
+
+
+def _grep(root: Path, pattern: str, path: str = ".", include: str = "",
+          ignore_case: bool = False, context: int = 0, max_results: int = 60) -> str:
+    import fnmatch as _fnmatch
+    import re as _re
+
+    if not str(pattern or ""):
+        raise ValueError("pattern must not be empty")
+    try:
+        rx = _re.compile(pattern, _re.IGNORECASE if ignore_case else 0)
+    except _re.error as exc:
+        raise ValueError(f"bad regular expression: {exc}") from exc
+    base = _resolve_inside(root, path)
+    if not base.exists():
+        raise FileNotFoundError(f"no such path: {path}")
+    try:
+        limit = max(1, min(int(max_results or 60), 200))
+    except (TypeError, ValueError):
+        limit = 60
+    try:
+        ctx = max(0, min(int(context or 0), 5))
+    except (TypeError, ValueError):
+        ctx = 0
+
+    out: list[str] = []
+    hits = 0
+    truncated = False
+    for file_path in _iter_files(base, _GREP_SKIP_DIRS):
+        if include:
+            try:
+                rel_try = file_path.relative_to(root).as_posix()
+            except ValueError:
+                rel_try = file_path.name
+            if not (
+                _fnmatch.fnmatch(file_path.name, include)
+                or _fnmatch.fnmatch(rel_try, include)
+            ):
+                continue
+        try:
+            size = file_path.stat().st_size
+        except OSError:
+            continue
+        if size > _GREP_MAX_BYTES:
+            continue
+        try:
+            raw = file_path.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue                       # binary
+        text = raw.decode("utf-8", "replace")
+        lines = text.splitlines()
+        matched_indexes = [i for i, line in enumerate(lines) if rx.search(line)]
+        if not matched_indexes:
+            continue
+        rel = file_path.relative_to(root).as_posix()
+        shown: set[int] = set()
+        for index in matched_indexes:
+            if hits >= limit:
+                truncated = True
+                break
+            lo, hi = max(0, index - ctx), min(len(lines), index + ctx + 1)
+            for i in range(lo, hi):
+                if i in shown:
+                    continue
+                shown.add(i)
+                marker = ":" if i == index else "-"
+                out.append(f"{rel}{marker}{i + 1}{marker} {lines[i][:400]}")
+            if ctx:
+                out.append("--")
+            hits += 1
+        if truncated:
+            break
+    if not hits:
+        return f"no matches for {pattern!r}" + (f" in {path}" if path not in (".", "") else "")
+    body = "\n".join(out).rstrip()
+    if body.endswith("--"):
+        body = body[:-2].rstrip()
+    if truncated:
+        body += f"\n…(stopped at {limit} matching lines; narrow the pattern or include)"
+    return body
+
+
+def _todo_write(items: Any) -> str:
+    """Render a todo list. Stateless on purpose: the model resends the whole
+    list, so the transcript is the only place it lives -- a replay shows it."""
+    if not isinstance(items, list):
+        raise ValueError("items must be a list")
+    marks = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
+    lines: list[str] = []
+    done = 0
+    for index, item in enumerate(items[:100], 1):
+        if not isinstance(item, dict):
+            raise ValueError("each item must be an object with content and status")
+        content = " ".join(str(item.get("content") or "").split())[:200] or "(no content)"
+        status = str(item.get("status") or "pending")
+        if status not in marks:
+            raise ValueError(f"item {index}: status must be pending, in_progress or completed")
+        if status == "completed":
+            done += 1
+        lines.append(f"{index}. {marks[status]} {content}")
+    total = len(lines)
+    body = "\n".join(lines) or "(empty todo list)"
+    return f"Todo list updated ({done}/{total} done):\n{body}"
 
 
 def _list(root: Path, path: str = ".") -> str:

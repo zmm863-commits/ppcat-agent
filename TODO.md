@@ -33,6 +33,13 @@ MCP 客户端（`--mcp NAME=COMMAND`）、AGENTS.md 注入、工具参数校验�
 记录见 [docs/开发周期-0.9.0-20261217.md](docs/开发周期-0.9.0-20261217.md)。
 未做：MCP HTTP 授权（OAuth）、旧 HTTP+SSE、SSE 断流续传、OTel GenAI 导出（等 Stable）。
 
+## 2.47 0.10.0（2026-12-20）成熟 agent 常规件
+
+`grep`/`glob` 内置工具、`todo_write`、`.ppcat/commands/<名>.md` 自定义提示词命令、
+`run --json` / `resume --last`、`ppcat commands`；记录见
+[docs/开发周期-0.10.0-20261220.md](docs/开发周期-0.10.0-20261220.md)。
+未做：检查点/回滚、子 agent、LSP 诊断、@文件引用、plan 预设、stream-json。
+
 ## 2.5 外部审计留下的问题
 
 四轮外部审计都已核实并处理，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)
