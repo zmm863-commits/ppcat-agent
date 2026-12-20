@@ -7,28 +7,34 @@ per-turn snapshots (a shadow git repo, an automatic commit, or file copies);
 ppcat cannot assume git is installed and does not auto-commit, so this is the
 smallest design that keeps those promises:
 
-  * **per file, before the write** — when `write_file` or `edit` is about to
+  * **per file, before every write** — when `write_file` or `edit` is about to
     touch a path, the file's current contents (or the fact that it did not
-    exist) are copied under `.ppcat/checkpoints/<session-id>/`. Nothing else
-    in the workspace is touched.
-  * **first state wins** — the first time a session touches a path, that is
-    the state `restore` returns to; later writes in the same session do not
-    overwrite the snapshot.
-  * **manifest is a JSONL ledger** — one line per path: whether it existed, the
-    backup's relative path, size and sha256. A missing backup or a hash
-    mismatch is reported, never silently overwritten.
+    exist) are copied under `.ppcat/checkpoints/<session-id>/files/<seq>/`.
+    Nothing else in the workspace is touched.
+  * **timeline** — every write gets its own numbered snapshot (`seq` 1, 2, 3 …
+    in the order the writes happen, across all files). `restore` with no
+    target goes back to before the session started; `restore --to K` goes back
+    to just before the K-th file write: for each path, the first write at or
+    after K is undone by putting that write's pre-state back; paths that were
+    never touched at or after K are left alone.
+  * **manifest is a JSONL ledger** — one line per write: `seq`, `path`,
+    whether the file existed, the backup's relative path, size and sha256.
+    A missing backup or a hash mismatch is reported, never silently overwritten.
   * **`restore` is explicit** — `ppcat restore <log>` (or `--last`) applies the
-    snapshots; `--dry-run` prints the plan and `--path` narrows it to one file.
-    Restoring a session also removes the files that session created.
+    snapshots; `--dry-run` prints the plan, `--path` narrows it to one file,
+    `--list` shows the timeline and `--purge` removes this session's snapshots.
+  * **size caps** — a single file over `MAX_FILE_BYTES`, or a session whose
+    snapshots would exceed `MAX_TOTAL_BYTES`, is recorded as skipped instead of
+    copied; a restore reports exactly which files it could not bring back.
 
 Honest limits, stated in the docs too:
 
   * only tools that **declare which argument is a file path** are covered
     (`Tool.writes`), i.e. the built-in `write_file` and `edit`; `bash` can
     change anything and is not snapshotted, and neither are MCP/plugin tools;
-  * files larger than `MAX_FILE_BYTES` are recorded as skipped, not copied;
-  * the snapshot is the state before the session's first touch, not a timeline
-    of every intermediate version.
+  * snapshots live until `--purge` (no automatic retention yet);
+  * a file's *state before the session's first touch* is always available,
+    and any intermediate state is addressable through `--to K`.
 """
 # SPDX-License-Identifier: MIT
 
@@ -49,6 +55,10 @@ FILES_DIR = "files"
 # write would cost more disk than the edit is worth. Recorded as skipped so a
 # restore can say exactly which files it could not bring back.
 MAX_FILE_BYTES = 2 * 1024 * 1024
+# One session that edits the same file a hundred times should not be able to
+# fill the disk with snapshots. Hitting this cap turns later writes into
+# "skipped" entries; the first N versions still restore fine.
+MAX_TOTAL_BYTES = 20 * 1024 * 1024
 
 
 def checkpoint_dir_for(log_path: Path | str) -> Path:
@@ -81,30 +91,78 @@ class CheckpointStore:
         self.dir = Path(directory)
         self.manifest = self.dir / MANIFEST_NAME
         self._lock = threading.Lock()
-        self._seen: set[str] | None = None
+        self._entries: list[dict[str, Any]] | None = None
+
+    # -- manifest -----------------------------------------------------------
+
+    def _load(self) -> list[dict[str, Any]]:
+        """The manifest, in order. Entries written before `seq` existed get
+        their line number as seq, so old checkpoints still have a timeline."""
+        if self._entries is not None:
+            return self._entries
+        entries: list[dict[str, Any]] = []
+        if self.manifest.is_file():
+            try:
+                lines = self.manifest.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue                    # a torn tail line is skipped, not fatal
+                if not isinstance(entry, dict) or not entry.get("path"):
+                    continue
+                try:
+                    seq = int(entry.get("seq") or 0)
+                except (TypeError, ValueError):
+                    seq = 0
+                if seq <= 0:
+                    seq = len(entries) + 1
+                entry["seq"] = seq
+                entries.append(entry)
+        self._entries = entries
+        return entries
+
+    def entries(self) -> list[dict[str, Any]]:
+        """Every snapshot entry (copy of the list), oldest write first."""
+        return list(self._load())
+
+    def raw_entries(self) -> list[dict[str, Any]]:
+        """Backwards-compatible alias of :meth:`entries`."""
+        return self.entries()
+
+    def first_by_path(self) -> dict[str, dict[str, Any]]:
+        first: dict[str, dict[str, Any]] = {}
+        for entry in self._load():
+            rel = str(entry.get("path") or "")
+            if rel and rel not in first:
+                first[rel] = entry
+        return first
+
+    def max_seq(self) -> int:
+        return max((int(e.get("seq") or 0) for e in self._load()), default=0)
 
     # -- write side ---------------------------------------------------------
 
-    def _load_seen(self) -> set[str]:
-        if self._seen is None:
-            self._seen = set(self.first_by_path().keys())
-        return self._seen
-
     def backup(self, target: Path, call_id: str = "") -> dict[str, Any] | None:
-        """Snapshot `target` before a tool changes it. Returns the entry, or
-        None when this path was already snapshotted in this session.
+        """Snapshot `target` before a tool changes it.
 
-        `target` is the resolved absolute path; it must be inside the root (the
-        caller resolved it through the same workspace guard the tools use).
+        Every write gets its own entry and seq -- that is what makes `--to K`
+        possible. Returns the new entry.
         """
         from .events import now
 
         target = Path(target)
         rel = target.relative_to(self.root).as_posix()
         with self._lock:
-            if rel in self._load_seen():
-                return None
+            entries = self._load()
+            seq = self.max_seq() + 1
             entry: dict[str, Any] = {
+                "seq": seq,
                 "path": rel,
                 "existed": False,
                 "backup": "",
@@ -122,9 +180,14 @@ class CheckpointStore:
                     entry["skipped"] = f"stat failed: {exc}"
                 else:
                     entry["size"] = size
+                    spent = sum(int(e.get("size") or 0) for e in entries)
                     if size > MAX_FILE_BYTES:
                         entry["skipped"] = (
                             f"too large to snapshot ({size} bytes > {MAX_FILE_BYTES})"
+                        )
+                    elif spent + size > MAX_TOTAL_BYTES:
+                        entry["skipped"] = (
+                            f"session snapshot budget exceeded ({spent + size} > {MAX_TOTAL_BYTES})"
                         )
                     else:
                         try:
@@ -132,7 +195,7 @@ class CheckpointStore:
                         except OSError as exc:
                             entry["skipped"] = f"read failed: {exc}"
                         else:
-                            backup_rel = f"{FILES_DIR}/{rel}"
+                            backup_rel = f"{FILES_DIR}/{seq}/{rel}"
                             backup_path = self.dir / backup_rel
                             backup_path.parent.mkdir(parents=True, exist_ok=True)
                             tmp = backup_path.with_name(backup_path.name + ".tmp")
@@ -149,38 +212,10 @@ class CheckpointStore:
             with self.manifest.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 handle.flush()
-            self._seen.add(rel)
+            entries.append(entry)
             return entry
 
-    # -- read side ----------------------------------------------------------
-
-    def raw_entries(self) -> list[dict[str, Any]]:
-        if not self.manifest.is_file():
-            return []
-        out: list[dict[str, Any]] = []
-        try:
-            lines = self.manifest.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return []
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue                    # a torn tail line is skipped, not fatal
-            if isinstance(entry, dict) and entry.get("path"):
-                out.append(entry)
-        return out
-
-    def first_by_path(self) -> dict[str, dict[str, Any]]:
-        first: dict[str, dict[str, Any]] = {}
-        for entry in self.raw_entries():
-            rel = str(entry.get("path") or "")
-            if rel and rel not in first:
-                first[rel] = entry
-        return first
+    # -- restore planning ---------------------------------------------------
 
     def _safe_target(self, rel: str) -> Path | None:
         candidate = (self.root / rel).resolve()
@@ -188,57 +223,113 @@ class CheckpointStore:
             return None
         return candidate
 
-    def plan(self, only_path: str | None = None) -> tuple[list[RestoreOp], list[str]]:
-        """Work out what a restore would do, without touching anything."""
+    def _op_for(self, rel: str, entry: dict[str, Any]) -> tuple[RestoreOp | None, str | None]:
+        """What restoring to *entry's pre-state* means for one path."""
+        target = self._safe_target(rel)
+        if target is None:
+            return None, f"{rel}: 路径逃出了工作区，拒绝恢复"
+        skipped = str(entry.get("skipped") or "")
+        if skipped:
+            return RestoreOp("skip", rel, skipped, entry), None
+        if entry.get("existed"):
+            backup_rel = str(entry.get("backup") or "")
+            backup = (self.dir / backup_rel).resolve() if backup_rel else None
+            if backup is None or not backup.is_file():
+                return (
+                    RestoreOp("skip", rel, "备份文件缺失", entry),
+                    f"{rel}: 备份文件缺失（{backup_rel or '未记录'}）",
+                )
+            if self.dir.resolve() not in backup.parents:
+                return (
+                    RestoreOp("skip", rel, "备份路径异常", entry),
+                    f"{rel}: 备份路径异常，拒绝读取",
+                )
+            try:
+                blob = backup.read_bytes()
+            except OSError as exc:
+                return (
+                    RestoreOp("skip", rel, f"读备份失败：{exc}", entry),
+                    f"{rel}: 读备份失败 {exc}",
+                )
+            digest = hashlib.sha256(blob).hexdigest()
+            if entry.get("sha256") and digest != entry["sha256"]:
+                return (
+                    RestoreOp("skip", rel, "备份校验失败", entry),
+                    f"{rel}: 备份内容校验失败（sha256 不符），拒绝覆盖",
+                )
+            return RestoreOp("restore", rel, f"{len(blob)} 字节回写", entry), None
+        if target.is_file() or target.is_symlink():
+            return RestoreOp("delete", rel, "会话新建，恢复到会话前即删除", entry), None
+        return RestoreOp("already-absent", rel, "会话新建但已不存在", entry), None
+
+    def plan(
+        self,
+        only_path: str | None = None,
+        to_seq: int | None = None,
+    ) -> tuple[list[RestoreOp], list[str]]:
+        """Work out what a restore would do, without touching anything.
+
+        *to_seq=None* means "before the session started" (each path's first
+        snapshot). *to_seq=K* means "just before the K-th file write": for each
+        path, undo its first write at or after K by restoring that write's
+        pre-state; paths untouched at or after K stay as they are.
+        """
         ops: list[RestoreOp] = []
         problems: list[str] = []
-        first = self.first_by_path()
+        entries = self._load()
+        wanted: str | None = None
         if only_path:
             wanted = Path(only_path).as_posix().lstrip("./")
+
+        if to_seq is not None:
+            limit = int(to_seq)
+            top = self.max_seq()
+            if limit < 1 or limit > top:
+                problems.append(f"--to {limit} 超出范围（本会话的写入序号是 1..{top}）")
+                return ops, problems
+            by_path: dict[str, list[dict[str, Any]]] = {}
+            for entry in entries:
+                rel = str(entry.get("path") or "")
+                if rel:
+                    by_path.setdefault(rel, []).append(entry)
+            for rel, items in by_path.items():
+                if wanted is not None and rel != wanted:
+                    continue
+                items.sort(key=lambda e: int(e.get("seq") or 0))
+                victims = [e for e in items if int(e.get("seq") or 0) >= limit]
+                if not victims:
+                    continue              # nothing at/after K touched this path
+                op, problem = self._op_for(rel, victims[0])
+                if op is not None:
+                    ops.append(op)
+                if problem:
+                    problems.append(problem)
+            if wanted is not None and not any(
+                str(e.get("path") or "") == wanted for e in entries
+            ):
+                problems.append(f"这个会话的检查点里没有 {wanted}")
+            return ops, problems
+
+        first = self.first_by_path()
+        if wanted is not None:
             first = {k: v for k, v in first.items() if k == wanted}
             if not first:
                 problems.append(f"这个会话的检查点里没有 {wanted}")
         for rel, entry in first.items():
-            target = self._safe_target(rel)
-            if target is None:
-                problems.append(f"{rel}: 路径逃出了工作区，拒绝恢复")
-                continue
-            skipped = str(entry.get("skipped") or "")
-            if skipped:
-                ops.append(RestoreOp("skip", rel, skipped, entry))
-                continue
-            if entry.get("existed"):
-                backup_rel = str(entry.get("backup") or "")
-                backup = (self.dir / backup_rel).resolve() if backup_rel else None
-                if backup is None or not backup.is_file():
-                    problems.append(f"{rel}: 备份文件缺失（{backup_rel or '未记录'}）")
-                    ops.append(RestoreOp("skip", rel, "备份文件缺失", entry))
-                    continue
-                if self.dir.resolve() not in backup.parents:
-                    problems.append(f"{rel}: 备份路径异常，拒绝读取")
-                    ops.append(RestoreOp("skip", rel, "备份路径异常", entry))
-                    continue
-                try:
-                    blob = backup.read_bytes()
-                except OSError as exc:
-                    problems.append(f"{rel}: 读备份失败 {exc}")
-                    ops.append(RestoreOp("skip", rel, f"读备份失败：{exc}", entry))
-                    continue
-                digest = hashlib.sha256(blob).hexdigest()
-                if entry.get("sha256") and digest != entry["sha256"]:
-                    problems.append(f"{rel}: 备份内容校验失败（sha256 不符），拒绝覆盖")
-                    ops.append(RestoreOp("skip", rel, "备份校验失败", entry))
-                    continue
-                ops.append(RestoreOp("restore", rel, f"{len(blob)} 字节回写", entry))
-            else:
-                if target.is_file() or target.is_symlink():
-                    ops.append(RestoreOp("delete", rel, "会话新建，恢复到会话前即删除", entry))
-                else:
-                    ops.append(RestoreOp("already-absent", rel, "会话新建但已不存在", entry))
+            op, problem = self._op_for(rel, entry)
+            if op is not None:
+                ops.append(op)
+            if problem:
+                problems.append(problem)
         return ops, problems
 
-    def apply(self, only_path: str | None = None, dry_run: bool = False) -> tuple[list[RestoreOp], list[str]]:
-        ops, problems = self.plan(only_path)
+    def apply(
+        self,
+        only_path: str | None = None,
+        dry_run: bool = False,
+        to_seq: int | None = None,
+    ) -> tuple[list[RestoreOp], list[str]]:
+        ops, problems = self.plan(only_path, to_seq)
         if dry_run:
             return ops, problems
         for op in ops:
@@ -270,5 +361,5 @@ class CheckpointStore:
 
 
 def remove_dir(directory: Path) -> None:
-    """Delete a checkpoint directory (used by tests/cleanup; CLI has no purge yet)."""
+    """Delete one session's checkpoint directory (`ppcat restore --purge`)."""
     shutil.rmtree(directory, ignore_errors=True)

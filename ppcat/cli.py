@@ -270,6 +270,23 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--last", action="store_true", help="use the newest session in this workspace")
     restore.add_argument("--dry-run", action="store_true", help="only print what would change")
     restore.add_argument("--path", default=None, help="restore one workspace-relative file only")
+    restore.add_argument(
+        "--to",
+        type=int,
+        default=None,
+        metavar="SEQ",
+        help="roll back to just before the SEQ-th file write in this session (see --list)",
+    )
+    restore.add_argument(
+        "--list",
+        action="store_true",
+        help="list this session's snapshots (seq, path, pre-state, call, time) and exit",
+    )
+    restore.add_argument(
+        "--purge",
+        action="store_true",
+        help="delete this session's snapshot directory and exit",
+    )
     restore.add_argument("--workspace", default=".", help="workspace root")
 
     replay = sub.add_parser("replay", help="render a session log")
@@ -1072,6 +1089,21 @@ def cmd_restore(args: argparse.Namespace) -> int:
             if isolated.is_dir():
                 workspace = isolated
     store = CheckpointStore(workspace, checkpoint_dir_for(log_path))
+    if args.list and args.purge:
+        print("[restore] --list 与 --purge 不能同时用", file=sys.stderr)
+        return 2
+    if args.to is not None and (args.list or args.purge):
+        print("[restore] --to 不能和 --list / --purge 一起用", file=sys.stderr)
+        return 2
+    if args.purge:
+        if not store.dir.is_dir():
+            print(f"[restore] 这个会话没有检查点目录（{store.dir}）", file=sys.stderr)
+            return 1
+        from .checkpoint import remove_dir
+
+        remove_dir(store.dir)
+        print(f"已删除检查点目录：{store.dir}", file=sys.stderr)
+        return 0
     if not store.manifest.is_file():
         print(
             f"[restore] 这个会话没有检查点（{store.manifest}）。"
@@ -1079,20 +1111,39 @@ def cmd_restore(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    ops, problems = store.apply(only_path=args.path, dry_run=bool(args.dry_run))
+    if args.list:
+        entries = store.entries()
+        for entry in entries:
+            seq = int(entry.get("seq") or 0)
+            rel = str(entry.get("path") or "")
+            if entry.get("skipped"):
+                state = f"写入前：{entry['existed'] and '已存在' or '不存在'}（未备份：{entry['skipped']}）"
+            elif entry.get("existed"):
+                state = f"写入前：已存在（{entry.get('size') or 0} 字节）"
+            else:
+                state = "写入前：不存在（新建，恢复时删除）"
+            call = f"  call={entry.get('call_id')}" if entry.get("call_id") else ""
+            print(f"  [{seq:>3}] {rel}  {state}{call}")
+        print(
+            f"共 {len(entries)} 条快照；不带 --to 恢复会话开始前，--to K 恢复到第 K 次写入之前",
+            file=sys.stderr,
+        )
+        return 0
+    ops, problems = store.apply(only_path=args.path, dry_run=bool(args.dry_run), to_seq=args.to)
     labels = {
         "restore": "回写",
         "delete": "删除（会话新建）",
         "skip": "跳过",
         "already-absent": "不用动（会话新建但已不存在）",
     }
+    target_desc = f"第 {args.to} 次写入之前" if args.to is not None else "会话开始前"
     for op in ops:
         detail = f"：{op.detail}" if op.detail else ""
         print(f"  [{labels.get(op.action, op.action)}] {op.path}{detail}")
     if not args.dry_run and any(op.action in ("restore", "delete") for op in ops):
-        print(f"已恢复 {log_path} 的检查点（共 {len(ops)} 个文件）", file=sys.stderr)
+        print(f"已恢复 {log_path} 的检查点（{target_desc}，共 {len(ops)} 个文件）", file=sys.stderr)
     elif args.dry_run:
-        print("（--dry-run：只列出会做什么，没有动任何文件）", file=sys.stderr)
+        print(f"（--dry-run：只列出会做什么，没有动任何文件；目标：{target_desc}）", file=sys.stderr)
     for problem in problems:
         print(f"[restore] {problem}", file=sys.stderr)
     return 1 if problems or not ops else 0

@@ -18,6 +18,11 @@ from pathlib import Path
 
 from ppcat.budget import SUMMARY_PREFIX, Compactor, estimate_tokens
 from ppcat.checkpoint import CheckpointStore, checkpoint_dir_for
+
+
+def store_dir(path):
+    """Tiny wrapper so a test can ask "is this checkpoint dir gone?"."""
+    return Path(str(path))
 from ppcat.events import (
     ASSISTANT_MESSAGE,
     COMPACTION,
@@ -3243,7 +3248,7 @@ class TestCheckpoints(unittest.TestCase):
         self.assertEqual(set(entries), {"a.txt", "b.txt"})
         self.assertTrue(entries["a.txt"]["existed"])
         self.assertFalse(entries["b.txt"]["existed"])
-        self.assertEqual(len(store.raw_entries()), 2, "每个文件只留会话开始前一份")
+        self.assertEqual(len(store.raw_entries()), 3, "每次写入前各留一版（a 两次、b 一次）")
 
         ops, problems = store.apply()
         self.assertEqual(problems, [])
@@ -3287,7 +3292,7 @@ class TestCheckpoints(unittest.TestCase):
     def test_a_tampered_backup_is_refused_not_written_over_the_workspace(self) -> None:
         self._run("c1", "edit", path="a.txt", old_string="original", new_string="changed")
         store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
-        backup = store.dir / "files" / "a.txt"
+        backup = store.dir / str(store.first_by_path()["a.txt"]["backup"])
         backup.write_text("tampered", encoding="utf-8")
         (self.ws / "a.txt").write_text("work in progress", encoding="utf-8")
         ops, problems = store.apply()
@@ -3309,6 +3314,163 @@ class TestCheckpoints(unittest.TestCase):
             self.assertEqual(self.tools.get(name).writes, ("path",))
         for name in ("read_file", "list_dir", "bash", "grep", "glob", "todo_write"):
             self.assertEqual(self.tools.get(name).writes, (), name)
+
+    def _write_scenario(self) -> None:
+        """a.txt: v0 -> v1 (写) -> v2 (改) -> v3 (改)；b.txt 在中间新建。seq=1..4。"""
+        self._run("c1", "write_file", path="a.txt", content="v1\n")
+        self._run("c2", "edit", path="a.txt", old_string="v1", new_string="v2")
+        self._run("c3", "write_file", path="b.txt", content="b1")
+        self._run("c4", "edit", path="a.txt", old_string="v2", new_string="v3")
+
+    def test_restore_to_a_step_uses_that_steps_pre_state(self) -> None:
+        self._write_scenario()
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        seqs = [(e["seq"], e["path"]) for e in store.entries()]
+        self.assertEqual(
+            seqs,
+            [(1, "a.txt"), (2, "a.txt"), (3, "b.txt"), (4, "a.txt")],
+            "每次写入前一条，按发生顺序编号",
+        )
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "v3\n")
+        self.assertEqual((self.ws / "b.txt").read_text(encoding="utf-8"), "b1")
+
+        # 回到第 4 次写入之前：只撤销对 a 的第 4 次写入；b 在 K 之后没被碰过，保持不动
+        ops, problems = store.apply(to_seq=4)
+        self.assertEqual(problems, [])
+        self.assertEqual([op.path for op in ops], ["a.txt"])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "v2\n")
+        self.assertEqual((self.ws / "b.txt").read_text(encoding="utf-8"), "b1")
+
+        # 回到第 3 次写入之前：撤销第 4 次改 a 与第 3 次新建 b
+        ops, problems = store.apply(to_seq=3)
+        self.assertEqual(problems, [])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "v2\n")
+        self.assertFalse((self.ws / "b.txt").exists())
+
+        # 回到第 2 次写入之前：a 撤销第 2 次（取它写入前的 v1）
+        ops, problems = store.apply(to_seq=2)
+        self.assertEqual(problems, [])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "v1\n")
+
+        # 回到第 1 次写入之前：a 回到会话前的 v0
+        ops, problems = store.apply(to_seq=1)
+        self.assertEqual(problems, [])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "original content\n")
+
+    def test_restore_to_with_path_leaves_other_files_alone(self) -> None:
+        self._write_scenario()
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        ops, problems = store.apply(only_path="a.txt", to_seq=2)
+        self.assertEqual(problems, [])
+        self.assertEqual([op.path for op in ops], ["a.txt"])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "v1\n")
+        self.assertEqual((self.ws / "b.txt").read_text(encoding="utf-8"), "b1",
+                         "--path 时别的文件不动")
+
+    def test_restore_to_out_of_range_is_reported(self) -> None:
+        self._write_scenario()
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        for bad in (0, 99):
+            ops, problems = store.apply(to_seq=bad)
+            self.assertEqual(ops, [])
+            self.assertTrue(problems and "超出范围" in problems[0], problems)
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "v3\n")
+
+    def test_a_manifest_from_before_seq_existed_still_has_a_timeline(self) -> None:
+        # 旧版（0.11.0）manifest 没 seq：行号即序号，备份在 files/<相对路径>
+        import hashlib
+
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        blob = b"original content\n"
+        backup = store.dir / "files" / "a.txt"
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.write_bytes(blob)
+        lines = [
+            json.dumps({"path": "a.txt", "existed": True, "backup": "files/a.txt",
+                        "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest(),
+                        "call_id": "old", "at": "x", "skipped": ""}),
+            json.dumps({"path": "b.txt", "existed": False, "backup": "", "size": 0,
+                        "sha256": "", "call_id": "old", "at": "x", "skipped": ""}),
+        ]
+        store.manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (self.ws / "a.txt").write_text("changed", encoding="utf-8")
+        (self.ws / "b.txt").write_text("new", encoding="utf-8")
+
+        entries = store.entries()
+        self.assertEqual([e["seq"] for e in entries], [1, 2])
+        self.assertEqual(store.max_seq(), 2)
+        ops, problems = store.apply()
+        self.assertEqual(problems, [])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "original content\n")
+        self.assertFalse((self.ws / "b.txt").exists())
+
+        # 旧 manifest 之后的新备份接着编号（备份文件放在 files/<seq>/ 下）
+        (self.ws / "c.txt").write_text("fresh", encoding="utf-8")
+        entry = store.backup(self.ws / "c.txt", call_id="c9")
+        self.assertEqual(entry["seq"], 3)
+        self.assertEqual(entry["backup"], "files/3/c.txt")
+        self.assertTrue((store.dir / entry["backup"]).is_file())
+
+    def test_session_snapshot_budget_marks_later_versions_skipped(self) -> None:
+        from unittest import mock
+
+        one = self.ws / "one.txt"
+        two = self.ws / "two.txt"
+        one.write_text("a" * 8, encoding="utf-8")
+        two.write_text("b" * 8, encoding="utf-8")
+        with mock.patch("ppcat.checkpoint.MAX_TOTAL_BYTES", 10):
+            self._run("c1", "edit", path="one.txt", old_string="aaaa", new_string="z")
+            self._run("c2", "edit", path="two.txt", old_string="bbbb", new_string="z")
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        entries = store.entries()
+        self.assertFalse(entries[0].get("skipped"))
+        self.assertIn("budget", entries[1].get("skipped", ""))
+        ops, problems = store.apply(to_seq=1)
+        self.assertEqual(problems, [])
+        self.assertEqual(ops[-1].action, "skip")
+        self.assertIn("budget", ops[-1].detail)
+
+    def test_cli_list_purge_and_to(self) -> None:
+        self._write_scenario()
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--list", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0, err.getvalue())
+        text = out.getvalue()
+        self.assertIn("[  1] a.txt", text)
+        self.assertIn("[  3] b.txt", text)
+        self.assertIn("共 4 条快照", err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--to", "2", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "v1\n")
+        self.assertFalse((self.ws / "b.txt").exists())
+        self.assertIn("第 2 次写入之前", err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--purge", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertFalse(store_dir(self.tools.checkpoint_dir).exists())
+        self.assertIn("已删除检查点目录", err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--purge", "--workspace", str(self.ws)])
+        self.assertEqual(code, 1)
+        self.assertIn("没有检查点目录", err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--list", "--purge", "--workspace", str(self.ws)])
+        self.assertEqual(code, 2)
 
     def test_cli_restore_dry_run_and_apply_with_last(self) -> None:
         # 用真实 CLI 的 restore 命令（会话本身用 Agent 造，因为 demo 模型不写文件）
