@@ -354,6 +354,7 @@ class Hub:
         settings: ModelSettings | None = None,
         config_path: Path | None = None,
         mcp: list[str] | None = None,
+        checkpoint: bool = True,
         max_cost: float | None = None,
         price_in: float | None = None,
         price_out: float | None = None,
@@ -382,6 +383,7 @@ class Hub:
         self.plugin_paths = list(plugins or [])
         # MCP servers are started once per Hub and their tools attached to every
         # session's registry: a server per session would spawn N copies of npx.
+        self.checkpoint = checkpoint
         self.mcp_clients: list[Any] = []
         if mcp:
             from .mcp import start_all
@@ -556,6 +558,12 @@ class Hub:
 
     def _tools_for(self, ws: Path, index: int = 0, session_key: str = ""):
         tools = default_tools(ws)
+        if self.checkpoint and session_key:
+            from .checkpoint import checkpoint_dir_for
+            from .plat import data_dir as _data_dir
+
+            sid = session_key.split("::")[-1]
+            tools.checkpoint_dir = checkpoint_dir_for(_data_dir(ws) / "sessions" / f"{sid}.jsonl")
         policy = policy_from_settings(self.settings)
         if policy.active:
             tools.policy = policy
@@ -1452,6 +1460,7 @@ def serve(
     settings: ModelSettings | None = None,
     config_path: Path | str | None = None,
     mcp: list[str] | None = None,
+    checkpoint: bool = True,
     max_cost: float | None = None,
     price_in: float | None = None,
     price_out: float | None = None,
@@ -1490,6 +1499,7 @@ def serve(
         settings=settings,
         config_path=Path(config_path) if config_path else None,
         mcp=mcp,
+        checkpoint=checkpoint,
         max_cost=max_cost,
         price_in=price_in,
         price_out=price_out,

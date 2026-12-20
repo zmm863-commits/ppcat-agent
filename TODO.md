@@ -40,6 +40,14 @@ MCP 客户端（`--mcp NAME=COMMAND`）、AGENTS.md 注入、工具参数校验�
 [docs/开发周期-0.10.0-20261220.md](docs/开发周期-0.10.0-20261220.md)。
 未做：检查点/回滚、子 agent、LSP 诊断、@文件引用、plan 预设、stream-json。
 
+## 2.48 0.11.0（2026-12-20）检查点 / 回退
+
+`write_file`/`edit` 写入前自动留底（`.ppcat/checkpoints/<会话>/`，每文件会话前一份 + sha256），
+`ppcat restore [log|--last] [--dry-run] [--path]` 退回会话开始前（含删除会话新建文件）；
+`--no-checkpoint` / `checkpoint = false` 可关。记录见
+[docs/开发周期-0.11.0-20261220.md](docs/开发周期-0.11.0-20261220.md)。
+未做：bash/MCP/插件工具写的文件、会话中间某步回退（无时间线）、检查点清理、对话历史回退。
+
 ## 2.5 外部审计留下的问题
 
 四轮外部审计都已核实并处理，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)

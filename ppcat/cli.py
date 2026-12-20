@@ -113,6 +113,16 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument("--skills", default=None, help="directory of skill .md files")
         p.add_argument(
+            "--no-checkpoint",
+            dest="checkpoint",
+            action="store_false",
+            default=True,
+            help=(
+                "do not snapshot files before write_file/edit; `ppcat restore` "
+                "will then have nothing for this session"
+            ),
+        )
+        p.add_argument(
             "--mcp",
             action="append",
             default=[],
@@ -251,6 +261,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="list custom prompt commands (.ppcat/commands/<name>.md)",
     )
     commands_cmd.add_argument("--workspace", default=".", help="workspace root")
+
+    restore = sub.add_parser(
+        "restore",
+        help="roll back the files a session's write_file/edit calls changed",
+    )
+    restore.add_argument("log", nargs="?", default=None, help="session log (or use --last)")
+    restore.add_argument("--last", action="store_true", help="use the newest session in this workspace")
+    restore.add_argument("--dry-run", action="store_true", help="only print what would change")
+    restore.add_argument("--path", default=None, help="restore one workspace-relative file only")
+    restore.add_argument("--workspace", default=".", help="workspace root")
 
     replay = sub.add_parser("replay", help="render a session log")
     replay.add_argument("log")
@@ -585,6 +605,15 @@ def _audit_plugin(args: argparse.Namespace) -> int:
     return 0
 
 
+def _wire_checkpoints(args: argparse.Namespace, tools, log_path: Path) -> None:
+    """Point the registry at this session's snapshot directory (when enabled)."""
+    if not getattr(args, "checkpoint", True):
+        return
+    from .checkpoint import checkpoint_dir_for
+
+    tools.checkpoint_dir = checkpoint_dir_for(log_path)
+
+
 def _apply_mcp(args: argparse.Namespace, tools, workspace: Path) -> list:
     """Start MCP servers from --mcp and register their tools.
 
@@ -887,6 +916,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         extra_prompt=extra,
     )
     tools = default_tools(workspace)
+    _wire_checkpoints(args, tools, log_path)
     if len(skills):
         register_skill_tool(tools, skills)
     _apply_plugins(args, tools, skills, workspace)
@@ -966,6 +996,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print(f"[error] empty log: {log_path}", file=sys.stderr)
         return 1
     tools = default_tools(workspace)
+    _wire_checkpoints(args, tools, log_path)
     if len(skills):
         register_skill_tool(tools, skills)
     _apply_plugins(args, tools, skills, workspace)
@@ -999,6 +1030,72 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(_result_payload(result, log_path), ensure_ascii=False))
     return 0
+
+
+def _latest_session_log(workspace: Path) -> Path | None:
+    from .plat import data_dir
+
+    session_dir = data_dir(workspace) / "sessions"
+    logs = (
+        sorted(session_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+        if session_dir.is_dir()
+        else []
+    )
+    return logs[-1] if logs else None
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """Roll a session's snapshotted files back to their pre-session state."""
+    from .checkpoint import CheckpointStore, checkpoint_dir_for
+
+    workspace = Path(getattr(args, "workspace", ".") or ".").resolve()
+    log_path: Path | None = None
+    if getattr(args, "last", False):
+        log_path = _latest_session_log(workspace)
+        if log_path is None:
+            print(f"[restore] 这个工作区没有会话日志（{workspace}）", file=sys.stderr)
+            return 1
+    elif args.log:
+        log_path = Path(args.log)
+    else:
+        print("[restore] 需要会话日志路径，或用 --last 选本工作区最近的会话", file=sys.stderr)
+        return 2
+    # 若日志在 <ws>/.ppcat/sessions/<id>.jsonl 的标准位置且没显式指定 --workspace，
+    # 用日志推出来的工作区，避免「在别处敲命令恢复错目录」。
+    if args.workspace == ".":
+        parent = log_path.resolve().parent
+        if parent.name == "sessions" and parent.parent.name in (".ppcat", ".agentkit"):
+            workspace = parent.parent.parent
+            # isolate_sessions=true gives each session its own rooted copy; the
+            # snapshot paths are relative to that root, not to the project.
+            isolated = parent.parent / "isolation" / log_path.stem
+            if isolated.is_dir():
+                workspace = isolated
+    store = CheckpointStore(workspace, checkpoint_dir_for(log_path))
+    if not store.manifest.is_file():
+        print(
+            f"[restore] 这个会话没有检查点（{store.manifest}）。"
+            "检查点只记录开启检查点后 write_file/edit 改过的文件。",
+            file=sys.stderr,
+        )
+        return 1
+    ops, problems = store.apply(only_path=args.path, dry_run=bool(args.dry_run))
+    labels = {
+        "restore": "回写",
+        "delete": "删除（会话新建）",
+        "skip": "跳过",
+        "already-absent": "不用动（会话新建但已不存在）",
+    }
+    for op in ops:
+        detail = f"：{op.detail}" if op.detail else ""
+        print(f"  [{labels.get(op.action, op.action)}] {op.path}{detail}")
+    if not args.dry_run and any(op.action in ("restore", "delete") for op in ops):
+        print(f"已恢复 {log_path} 的检查点（共 {len(ops)} 个文件）", file=sys.stderr)
+    elif args.dry_run:
+        print("（--dry-run：只列出会做什么，没有动任何文件）", file=sys.stderr)
+    for problem in problems:
+        print(f"[restore] {problem}", file=sys.stderr)
+    return 1 if problems or not ops else 0
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
@@ -1252,6 +1349,7 @@ def cmd_device(args: argparse.Namespace) -> int:
         extra_prompt=read_agents_md(workspace),
     )
     tools = default_tools(workspace)
+    _wire_checkpoints(args, tools, log_path)
     if len(skills):
         register_skill_tool(tools, skills)
 
@@ -1491,6 +1589,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         settings=settings_from_args(args),
         config_path=getattr(args, "config_path", None),
         mcp=list(getattr(args, "mcp", []) or []),
+        checkpoint=getattr(args, "checkpoint", True),
         host=args.host,
         port=args.port,
         skills_dir=args.skills,
@@ -1738,6 +1837,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "run": cmd_run,
         "resume": cmd_resume,
+        "restore": cmd_restore,
         "replay": cmd_replay,
         "commit": cmd_commit,
         "device": cmd_device,

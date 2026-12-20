@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from ppcat.budget import SUMMARY_PREFIX, Compactor, estimate_tokens
+from ppcat.checkpoint import CheckpointStore, checkpoint_dir_for
 from ppcat.events import (
     ASSISTANT_MESSAGE,
     COMPACTION,
@@ -3209,6 +3210,156 @@ class TestJsonOutputAndResumeLast(unittest.TestCase):
     def test_resume_without_a_log_or_last_is_a_usage_error(self) -> None:
         code, _ = self._run(["resume", "--provider", "demo", "--workspace", str(_tmpdir())], _tmpdir())
         self.assertEqual(code, 2)
+
+
+# --- 11f2c. 检查点：write_file/edit 改之前留底，restore 退回去 -----------------
+
+
+class TestCheckpoints(unittest.TestCase):
+    """会话里改过的文件能整份退回会话开始前——只覆盖声明了写入路径的工具。"""
+
+    def setUp(self) -> None:
+        self.ws = _tmpdir()
+        (self.ws / "a.txt").write_text("original content\n", encoding="utf-8")
+        self.log = self.ws / ".ppcat" / "sessions" / "s1.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.log.write_text("", encoding="utf-8")   # 只用来推 checkpoint 目录
+        self.tools = default_tools(self.ws)
+        self.tools.checkpoint_dir = checkpoint_dir_for(self.log)
+
+    def _run(self, call_id: str, name: str, **arguments) -> str:
+        result = self.tools.run([{"id": call_id, "name": name, "arguments": arguments}])[0]
+        return ("ERR:" if result.is_error else "") + result.content
+
+    def test_first_touch_snapshot_restores_existing_and_removes_created(self) -> None:
+        self._run("c1", "write_file", path="b.txt", content="brand new")
+        self._run("c2", "edit", path="a.txt", old_string="original", new_string="changed")
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "changed content\n")
+        # 同一路径再改一次，不覆盖「会话开始前」那份
+        self._run("c3", "edit", path="a.txt", old_string="changed", new_string="changed2")
+
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        entries = store.first_by_path()
+        self.assertEqual(set(entries), {"a.txt", "b.txt"})
+        self.assertTrue(entries["a.txt"]["existed"])
+        self.assertFalse(entries["b.txt"]["existed"])
+        self.assertEqual(len(store.raw_entries()), 2, "每个文件只留会话开始前一份")
+
+        ops, problems = store.apply()
+        self.assertEqual(problems, [])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "original content\n")
+        self.assertFalse((self.ws / "b.txt").exists(), "会话新建的文件恢复时删掉")
+        self.assertEqual(
+            sorted(op.action for op in ops), ["delete", "restore"],
+        )
+
+    def test_dry_run_touches_nothing_and_path_restores_one_file(self) -> None:
+        self._run("c1", "write_file", path="b.txt", content="x")
+        self._run("c2", "edit", path="a.txt", old_string="original", new_string="changed")
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        ops, problems = store.apply(dry_run=True)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(ops), 2)
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "changed content\n")
+        self.assertTrue((self.ws / "b.txt").exists(), "dry-run 不许改文件")
+
+        store.apply(only_path="b.txt")
+        self.assertFalse((self.ws / "b.txt").exists())
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "changed content\n",
+                         "--path 只恢复指定的那个")
+
+    def test_an_oversized_file_is_recorded_as_skipped_and_left_alone(self) -> None:
+        from unittest import mock
+
+        big = self.ws / "big.txt"
+        big.write_text("y" * 5000, encoding="utf-8")
+        with mock.patch("ppcat.checkpoint.MAX_FILE_BYTES", 100):
+            self._run("c1", "edit", path="big.txt", old_string="y" * 10, new_string="z")
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        entry = store.first_by_path()["big.txt"]
+        self.assertTrue(entry["skipped"])
+        self.assertEqual(entry["backup"], "")
+        ops, problems = store.apply()
+        self.assertEqual(problems, [])
+        self.assertEqual(ops[0].action, "skip")
+        self.assertIn("too large", ops[0].detail)
+
+    def test_a_tampered_backup_is_refused_not_written_over_the_workspace(self) -> None:
+        self._run("c1", "edit", path="a.txt", old_string="original", new_string="changed")
+        store = CheckpointStore(self.ws, self.tools.checkpoint_dir)
+        backup = store.dir / "files" / "a.txt"
+        backup.write_text("tampered", encoding="utf-8")
+        (self.ws / "a.txt").write_text("work in progress", encoding="utf-8")
+        ops, problems = store.apply()
+        self.assertTrue(any("sha256" in p or "校验" in p for p in problems), problems)
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "work in progress",
+                         "校验失败时绝不能覆盖现场")
+
+    def test_without_checkpoint_dir_nothing_is_written(self) -> None:
+        fresh = _tmpdir()
+        plain = default_tools(fresh)
+        result = plain.run([
+            {"id": "c", "name": "write_file", "arguments": {"path": "n.txt", "content": "x"}}
+        ])[0]
+        self.assertFalse(result.is_error)
+        self.assertFalse((fresh / ".ppcat").exists(), "没开检查点就不该凭空建目录")
+
+    def test_only_write_file_and_edit_declare_write_paths(self) -> None:
+        for name in ("write_file", "edit"):
+            self.assertEqual(self.tools.get(name).writes, ("path",))
+        for name in ("read_file", "list_dir", "bash", "grep", "glob", "todo_write"):
+            self.assertEqual(self.tools.get(name).writes, (), name)
+
+    def test_cli_restore_dry_run_and_apply_with_last(self) -> None:
+        # 用真实 CLI 的 restore 命令（会话本身用 Agent 造，因为 demo 模型不写文件）
+        self._run("c1", "write_file", path="b.txt", content="brand new")
+        self._run("c2", "edit", path="a.txt", old_string="original", new_string="changed")
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--dry-run", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("dry-run", err.getvalue())
+        self.assertIn("b.txt", out.getvalue())
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "changed content\n")
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "original content\n")
+        self.assertFalse((self.ws / "b.txt").exists())
+        self.assertIn("已恢复", err.getvalue())
+
+    def test_cli_restore_without_a_checkpoint_explains_itself(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = main(["restore", "--last", "--workspace", str(self.ws)])
+        self.assertEqual(code, 1)
+        self.assertIn("没有检查点", err.getvalue())
+
+    def test_no_checkpoint_flag_skips_snapshots_end_to_end(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        ws = _tmpdir()
+        (ws / "a.txt").write_text("hi", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["run", "看看", "--provider", "demo", "--workspace", str(ws),
+                                   "--no-checkpoint"]), 0)
+        ckpt = ws / ".ppcat" / "checkpoints"
+        self.assertFalse(ckpt.exists(), "--no-checkpoint 不该建检查点")
 
 
 # --- 11f3. MCP：接上社区的工具生态 -----------------------------------------

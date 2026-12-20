@@ -226,6 +226,10 @@ class Tool:
     # nothing gets "none", which is why the kernel's own bash tool is marked
     # explicitly rather than inheriting it.
     effect: str = EFFECT_NONE
+    # Argument names that hold workspace-relative file paths this tool will
+    # modify, e.g. ("path",) for write_file/edit. Only declared paths are
+    # snapshotted before the call -- the checkpoint layer must not guess.
+    writes: tuple[str, ...] = ()
 
     def effect_class(self) -> str:
         return self.effect if self.effect in EFFECT_CLASSES else EFFECT_NONE
@@ -286,6 +290,12 @@ class ToolRegistry:
         self.before_hooks = []        # plugin hooks: fn(ToolCall) -> Verdict|str|None
         self.after_hooks = []         # plugin hooks: fn(ToolResult) -> ToolResult|None
         self.on_block = None          # callable(call, verdict) for the event stream
+        # Workspace root (set by default_tools) and where snapshots for this
+        # session go (set by the shell when checkpoints are on). Both must be
+        # present for a write_file/edit to be snapshotted.
+        self.root: Path | None = None
+        self.checkpoint_dir: Path | None = None
+        self._checkpoint_store = None
 
     # Every provider requires this shape for a function name, and the web UI
     # renders it: an unvalidated name is both a protocol error and an XSS vector.
@@ -528,6 +538,35 @@ class ToolRegistry:
                 result = updated
         return result
 
+    def _snapshot_before(self, tool: Tool, arguments: dict[str, Any], call_id: str) -> None:
+        """Copy each declared write target before the tool changes it.
+
+        A failed snapshot never blocks the write -- the user asked for the
+        change -- but it is reported on stderr so a skipped backup cannot turn
+        into a silent "restore does nothing".
+        """
+        if not self.checkpoint_dir or self.root is None or not tool.writes:
+            return
+        from .checkpoint import CheckpointStore
+
+        if self._checkpoint_store is None:
+            self._checkpoint_store = CheckpointStore(self.root, self.checkpoint_dir)
+        store = self._checkpoint_store
+        for key in tool.writes:
+            raw = arguments.get(key)
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                target = _resolve_inside(self.root, raw)
+            except (PermissionError, ValueError, OSError):
+                continue                 # the tool itself will report the bad path
+            try:
+                store.backup(target, call_id=call_id)
+            except Exception as exc:     # noqa: BLE001 - backup must not break the run
+                import sys as _sys
+
+                print(f"[checkpoint] 未能备份 {raw}: {type(exc).__name__}: {exc}", file=_sys.stderr)
+
     def _run_one(self, call: dict[str, Any], judged: bool = False) -> ToolResult:
         import time
 
@@ -595,6 +634,7 @@ class ToolRegistry:
                 ),
                 is_error=True,
             )
+        self._snapshot_before(tool, arguments, call_id)
         try:
             value = tool.fn(**arguments)
             text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
@@ -677,6 +717,7 @@ def default_tools(
     """
     root = Path(root).resolve()
     registry = ToolRegistry()
+    registry.root = root
 
     registry.add(
         Tool(
@@ -731,6 +772,7 @@ def default_tools(
             },
             fn=lambda path, content: _write(root, path, content),
             effect=EFFECT_IDEMPOTENT,
+            writes=("path",),
         )
     )
 
@@ -756,6 +798,7 @@ def default_tools(
                 root, path, old_string, new_string, replace_all
             ),
             effect=EFFECT_IDEMPOTENT,
+            writes=("path",),
         )
     )
 

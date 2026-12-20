@@ -58,6 +58,7 @@ _KEYS: dict[str, tuple[str, type]] = {
     # plural key onto a plural dest meant the value landed on an attribute
     # nothing ever read, so `deny_tools = ["bash"]` was silently dead config.
     "mcp": ("mcp", list),
+    "checkpoint": ("checkpoint", bool),
     "deny_tools": ("deny_tool", list),
     "confirm_tools": ("confirm_tool", list),
     "block_dangerous": ("block_dangerous", bool),

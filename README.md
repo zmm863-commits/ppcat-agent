@@ -28,6 +28,7 @@
 | `todo_write`：多步任务先列清单，清单留在对话记录里 | |
 | 自定义提示词命令：`.ppcat/commands/<名字>.md`，`/名字 参数` 展开后发给模型 | |
 | `ppcat run --json` 输出结构化结果；`ppcat resume --last` 续最近一个会话 | |
+| 检查点/回退：`write_file`/`edit` 改前留底，`ppcat restore` 退回会话开始前 | 会话中间任意一步的回退（每文件只有会话前一份） |
 | 改完一条命令提交（`ppcat commit`） | 发布到 PyPI |
 | 设备模式：相机触发 + 会说会转头（`ppcat device`） | |
 | 接 XR-ESP32S3 视觉模块：板端识别（人脸/颜色/二维码）直接进提示词、车体能走能转（`ppcat/xr.py`） | |
@@ -40,7 +41,7 @@
 
 ---
 
-## 它的特性：十条，每条都能验证
+## 它的特性：十一条，每条都能验证
 
 不是功能清单，是**设计上的选择**。每一条你都可以自己跑一遍确认。
 
@@ -201,6 +202,23 @@ ppcat report .ppcat/sessions     # 每轮多少 token、哪一步最贵、有没
 ```
 
 token 估算是按中英文分别标定的（中文 0.595 token/字，ASCII 0.226 token/字符），不是拍脑袋。
+
+### 11. 改坏了能退回去（检查点）
+
+```bash
+ppcat run "重构 src 目录"        # write_file / edit 改文件前自动留底
+ppcat restore --last --dry-run   # 先看会做什么（不动文件）
+ppcat restore --last             # 退回这次会话开始前
+ppcat restore <会话日志> --path src/app.py   # 只恢复一个文件
+```
+
+- 快照在 `.ppcat/checkpoints/<会话>/`：**每个文件只留「会话开始前」那一份**；manifest 一行一个文件，
+  带 sha256，校验不过就拒绝覆盖、如实报错。`restore` 会把会话新建的文件删掉、把改过的文件写回原内容。
+- 范围写清楚：只覆盖**声明了写入路径**的工具（内置 `write_file` / `edit`）。`bash`、MCP 与插件工具
+  改过的文件不在快照里；单文件超过 2MB 记成 skipped 不复制。
+- 默认开启；`--no-checkpoint` 或 `ppcat.toml` 里 `checkpoint = false` 关掉。会话日志放在
+  `<工作区>/.ppcat/sessions/` 时 `restore` 会从日志位置推出工作区；隔离会话（`isolate_sessions`）
+  也会自动用它的隔离目录。
 
 ---
 
@@ -508,7 +526,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：459 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：468 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -565,7 +583,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          459 个测试
+tests/          468 个测试
 bench/          性能基准
 ```
 
