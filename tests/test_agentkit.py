@@ -3534,9 +3534,8 @@ class TestFileReferences(unittest.TestCase):
         self.outer = _tmpdir()
         self.ws = self.outer / "ws"
         (self.ws / "src").mkdir(parents=True)
-        (self.ws / "src" / "app.py").write_text(
-            "def hello():\n    return 'hi'\n", encoding="utf-8"
-        )
+        # 按字节写死 LF：文本模式在 Windows 会写 CRLF，字节数（29）断言会跟着变。
+        (self.ws / "src" / "app.py").write_bytes(b"def hello():\n    return 'hi'\n")
         (self.ws / "notes.md").write_text("# Notes\nline\n", encoding="utf-8")
         (self.ws / "blob.bin").write_bytes(b"\x00\x01\x02secret")
         (self.outer / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
