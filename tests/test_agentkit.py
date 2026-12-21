@@ -3524,6 +3524,141 @@ class TestCheckpoints(unittest.TestCase):
         self.assertFalse(ckpt.exists(), "--no-checkpoint 不该建检查点")
 
 
+# --- 11f2d. @文件引用：用户指一下文件，模型就能看到内容 ---------------------
+
+
+class TestFileReferences(unittest.TestCase):
+    """消息里的 @path 把文件内容附上；不误伤邮箱/代码/不存在的路径。"""
+
+    def setUp(self) -> None:
+        self.outer = _tmpdir()
+        self.ws = self.outer / "ws"
+        (self.ws / "src").mkdir(parents=True)
+        (self.ws / "src" / "app.py").write_text(
+            "def hello():\n    return 'hi'\n", encoding="utf-8"
+        )
+        (self.ws / "notes.md").write_text("# Notes\nline\n", encoding="utf-8")
+        (self.ws / "blob.bin").write_bytes(b"\x00\x01\x02secret")
+        (self.outer / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+
+    def _expand(self, message: str):
+        from ppcat.references import expand
+
+        return expand(self.ws, message)
+
+    def test_an_at_path_attaches_the_content_after_the_message(self) -> None:
+        text, attached = self._expand("看看 @src/app.py 做了什么")
+        self.assertEqual(attached, ["src/app.py"])
+        self.assertIn("看看 @src/app.py 做了什么", text, "原话与 @token 不动")
+        self.assertIn("[referenced files]", text)
+        self.assertIn("--- src/app.py (2 lines, 29 bytes) ---", text)
+        self.assertIn("def hello():", text)
+        self.assertIn("--- end src/app.py ---", text)
+
+    def test_emails_directories_missing_and_outside_paths_are_left_alone(self) -> None:
+        for message in (
+            "mail me at foo@bar.com",
+            "看看 @nobody.txt",
+            "看看 @src",
+            "看看 @../secret.txt",
+            f"看看 @{self.outer / 'secret.txt'}",
+            "the decorator is @app.route('/x')",
+            "no at sign here",
+        ):
+            text, attached = self._expand(message)
+            self.assertEqual(attached, [], message)
+            self.assertEqual(text, message, message)
+            self.assertNotIn("TOP SECRET", text)
+
+    def test_an_absolute_path_inside_the_workspace_attaches_as_relative(self) -> None:
+        text, attached = self._expand(f"看 @{self.ws / 'notes.md'}")
+        self.assertEqual(attached, ["notes.md"])
+        self.assertIn("--- notes.md (2 lines", text)
+
+    def test_trailing_punctuation_is_not_part_of_the_path_and_duplicates_attach_once(self) -> None:
+        text, attached = self._expand("see @notes.md. and again @notes.md，ok")
+        self.assertEqual(attached, ["notes.md"])
+        self.assertEqual(text.count("--- notes.md ("), 1, "一份文件只附一次")
+        self.assertEqual(text.count("--- end notes.md ---"), 1)
+        self.assertIn("see @notes.md. and again @notes.md，ok", text)
+
+    def test_oversized_binary_and_over_limit_are_skipped_with_a_note(self) -> None:
+        from unittest import mock
+
+        text, attached = self._expand("看 @blob.bin")
+        self.assertEqual(attached, [])
+        self.assertIn("[reference notes]", text)
+        self.assertIn("binary file", text)
+        self.assertIn("@blob.bin", text, "@token 原样保留")
+
+        with mock.patch("ppcat.references.MAX_FILE_BYTES", 10):
+            text, attached = self._expand("看 @notes.md")
+        self.assertEqual(attached, [])
+        self.assertIn("too large", text)
+
+        for i in range(4):
+            (self.ws / f"f{i}.txt").write_text(f"file {i}\n", encoding="utf-8")
+        with mock.patch("ppcat.references.MAX_FILES", 2):
+            text, attached = self._expand(" ".join(f"@f{i}.txt" for i in range(4)))
+        self.assertEqual(attached, ["f0.txt", "f1.txt"])
+        self.assertIn("over the limit of 2 files", text)
+
+    def test_agent_run_records_references_in_the_log(self) -> None:
+        sessions = self.ws / ".ppcat" / "sessions"
+        sessions.mkdir(parents=True)
+        log = new_session(sessions / "s.jsonl", persona="p", model="t")
+        agent = Agent(
+            provider=MockProvider([Turn(text="看到了")]),
+            tools=default_tools(self.ws),
+            log=log,
+        )
+        agent.run("读一下 @notes.md")
+        user = [e for e in log.events if e.kind == USER_MESSAGE][-1]
+        self.assertEqual(user.data.get("references"), ["notes.md"])
+        self.assertIn("def hello()", (self.ws / "src" / "app.py").read_text(encoding="utf-8"))
+        self.assertIn("# Notes", user.data["text"])
+        self.assertIn("line", user.data["text"])
+        # 模型收到的也是这份带引用的消息
+        self.assertTrue(any("# Notes" in (m.get("content") or "") for m in log.messages()))
+        log.close()
+
+    def test_command_expansion_then_reference_attachment(self) -> None:
+        sessions = self.ws / ".ppcat" / "sessions"
+        cmds = self.ws / ".ppcat" / "commands"
+        cmds.mkdir(parents=True, exist_ok=True)
+        (cmds / "review.md").write_text("Review $ARGUMENTS\n", encoding="utf-8")
+        log = new_session(sessions / "s.jsonl", persona="p", model="t")
+        agent = Agent(
+            provider=MockProvider([Turn(text="ok")]),
+            tools=default_tools(self.ws),
+            log=log,
+        )
+        agent.run("/review @src/app.py")
+        user = [e for e in log.events if e.kind == USER_MESSAGE][-1]
+        self.assertEqual(user.data.get("command"), "review")
+        self.assertEqual(user.data.get("references"), ["src/app.py"])
+        self.assertTrue(user.data["text"].startswith("Review @src/app.py"))
+        self.assertIn("def hello():", user.data["text"])
+        log.close()
+
+    def test_cli_run_with_an_at_reference_end_to_end(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+        import glob as _glob
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["run", "看看 @src/app.py", "--provider", "demo", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0)
+        logs = sorted(_glob.glob(str(self.ws / ".ppcat" / "sessions" / "*.jsonl")))
+        self.assertEqual(len(logs), 1)
+        events = [json.loads(line) for line in Path(logs[0]).read_text(encoding="utf-8").splitlines() if line.strip()]
+        user = [e for e in events if e["kind"] == "user.message"][-1]
+        self.assertEqual(user["data"].get("references"), ["src/app.py"])
+        self.assertIn("def hello():", user["data"]["text"])
+
+
 # --- 11f3. MCP：接上社区的工具生态 -----------------------------------------
 
 

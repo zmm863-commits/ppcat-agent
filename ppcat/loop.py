@@ -311,6 +311,7 @@ class Agent:
         self.cancel.reset()
         self._check_budget_once()
         command_name: str | None = None
+        references: list[str] = []
         if message is not None and message.strip():
             # `.ppcat/commands/<name>.md` prompt templates: /name args expands
             # before the message is recorded, so the log holds what the model
@@ -318,10 +319,18 @@ class Agent:
             from .commands import expand as expand_command
 
             message, command_name = expand_command(self._workspace(), message)
+            # `@path` references are attached after command expansion (a
+            # command body can contain them) and before the message is logged,
+            # so the log holds the attached text plus which files went in.
+            from .references import expand as expand_references
+
+            message, references = expand_references(self._workspace(), message)
         if message is not None and message.strip():
             data = {"text": message.strip()}
             if command_name:
                 data["command"] = command_name
+            if references:
+                data["references"] = references
             self.log.append(USER_MESSAGE, data, durable=True)
 
         prompt_tokens = 0

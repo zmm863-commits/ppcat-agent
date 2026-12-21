@@ -156,7 +156,10 @@ class CheckpointStore:
         """
         from .events import now
 
-        target = Path(target)
+        # 目标统一 resolve 成与 self.root 同一种形态再求相对路径。Windows 上
+        # tempfile 等会给出 8.3 短路径（如 RUNNER~1），而 root 在构造函数里
+        # 已 resolve 成长路径，直接 relative_to 会因前缀不同抛 ValueError。
+        target = Path(target).resolve()
         rel = target.relative_to(self.root).as_posix()
         with self._lock:
             entries = self._load()
