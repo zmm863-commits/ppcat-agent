@@ -239,6 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print one JSON object with the result at the end (no streamed text)",
     )
+    run.add_argument(
+        "--json-stream",
+        action="store_true",
+        help='print one JSON object per event (NDJSON), ending with a {"type": "result"} object',
+    )
     common(run)
 
     resume = sub.add_parser("resume", help="continue a session from its log, optionally with a new instruction")
@@ -253,6 +258,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="print one JSON object with the result at the end (no streamed text)",
+    )
+    resume.add_argument(
+        "--json-stream",
+        action="store_true",
+        help="print one JSON object per event (NDJSON), ending with a {\"type\": \"result\"} object",
     )
     common(resume)
 
@@ -831,6 +841,38 @@ def _wire_cancel() -> CancelToken:
     return cancel
 
 
+def _emit_stream(record: dict) -> None:
+    """One NDJSON line, flushed so a consumer sees it as it happens."""
+    sys.stdout.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    sys.stdout.flush()
+
+
+def _make_stream_sink():
+    """on_event -> NDJSON on stdout: {"type": <event kind>, "data": {...}}."""
+
+    def sink(kind: str, data: dict) -> None:
+        _emit_stream({"type": kind, "data": data})
+
+    return sink
+
+
+def _event_sink(args: argparse.Namespace):
+    """Pick the event sink for this invocation (stream / quiet text / normal)."""
+    if getattr(args, "json_stream", False):
+        return _make_stream_sink()
+    return _make_sink(args.quiet or bool(getattr(args, "json", False)))
+
+
+def _emit_result(args: argparse.Namespace, result, log_path) -> None:
+    """The final line/object: a `result` record for --json-stream, or the
+    single object for --json. Plain mode prints nothing here."""
+    payload = _result_payload(result, log_path)
+    if getattr(args, "json_stream", False):
+        _emit_stream({"type": "result", "data": payload})
+    elif getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+
+
 def _result_payload(result, log_path) -> dict:
     """The --json answer: the same facts as _summarize, plus the text."""
     return {
@@ -913,6 +955,9 @@ def _report_changes(args: argparse.Namespace, workspace: Path, result) -> bool:
 
 def cmd_run(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
+    if getattr(args, "json", False) and getattr(args, "json_stream", False):
+        print("[run] --json 与 --json-stream 只能选一个", file=sys.stderr)
+        return 2
     skills = _load_skills(args)
     from .plat import data_dir
 
@@ -949,7 +994,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         token_limit=args.token_limit,
         cancel=_wire_cancel(),
-        on_event=_make_sink(args.quiet or bool(getattr(args, "json", False))),
+        on_event=_event_sink(args),
         auto_summarize=args.auto_summarize is not False,
         check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
         rerun_unknown=getattr(args, "rerun_unknown", False),
@@ -963,20 +1008,24 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - the shell reports, the kernel decides
         print(f"\n[error] {type(exc).__name__}: {exc}", file=sys.stderr)
         print(f"[log] {log_path}", file=sys.stderr)
-        if getattr(args, "json", False):
+        if getattr(args, "json_stream", False):
+            _emit_stream({"type": "error", "data": {"message": f"{type(exc).__name__}: {exc}", "log": str(log_path)}})
+        elif getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}", "log": str(log_path)}, ensure_ascii=False))
         return 1
     finally:
         log.close()
     _summarize(result, started)
-    if getattr(args, "json", False):
-        print(json.dumps(_result_payload(result, log_path), ensure_ascii=False))
+    _emit_result(args, result, log_path)
     ok = _report_changes(args, workspace, result)
     return 0 if ok else 3
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
+    if getattr(args, "json", False) and getattr(args, "json_stream", False):
+        print("[resume] --json 与 --json-stream 只能选一个", file=sys.stderr)
+        return 2
     skills = _load_skills(args)
     if getattr(args, "last", False):
         from .plat import data_dir
@@ -1028,7 +1077,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         token_limit=args.token_limit,
         cancel=_wire_cancel(),
-        on_event=_make_sink(args.quiet or bool(getattr(args, "json", False))),
+        on_event=_event_sink(args),
         auto_summarize=args.auto_summarize is not False,
         check=CheckSpec(args.check, rounds=args.check_rounds) if args.check else None,
         rerun_unknown=getattr(args, "rerun_unknown", False),
@@ -1044,8 +1093,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         log.close()
     print(f"\n[resumed from] {log_path}", file=sys.stderr)
     _summarize(result, started)
-    if getattr(args, "json", False):
-        print(json.dumps(_result_payload(result, log_path), ensure_ascii=False))
+    _emit_result(args, result, log_path)
     return 0
 
 

@@ -27,9 +27,9 @@
 | 内置只读搜索：`glob`（按路径找文件）与 `grep`（正则搜内容，带上下文/大小写/include） | 识别固件自动切换（要手动烧 bin） |
 | `todo_write`：多步任务先列清单，清单留在对话记录里 | |
 | 自定义提示词命令：`.ppcat/commands/<名字>.md`，`/名字 参数` 展开后发给模型 | |
-| `ppcat run --json` 输出结构化结果；`ppcat resume --last` 续最近一个会话 | |
+| `ppcat run --json` 输出一个结果对象、`--json-stream` 逐事件 NDJSON（最后一条是 `result`）；`ppcat resume --last` 续最近一个会话 | |
 | 检查点/回退：`write_file`/`edit` 每次改前留一版，`ppcat restore` 退回会话开始前或第 K 次写入之前（`--to`），可 `--list` / `--purge` | |
-| `@文件` 引用：消息里写 `@src/app.py`，内容附在消息后面一起给模型（邮箱里的 `@` 不误触；目录/越界/二进制/超大跳过并说明） | |
+| `@文件` 引用：`@src/app.py` 或行号范围 `@src/app.py:10-20` / `:10` / `:10-`，内容附在消息后面一起给模型（邮箱里的 `@` 不误触；目录/越界/二进制/超大跳过并说明） | |
 | 改完一条命令提交（`ppcat commit`） | 发布到 PyPI |
 | 设备模式：相机触发 + 会说会转头（`ppcat device`） | |
 | 接 XR-ESP32S3 视觉模块：板端识别（人脸/颜色/二维码）直接进提示词、车体能走能转（`ppcat/xr.py`） | |
@@ -115,6 +115,7 @@ ppcat run "..." --block-dangerous       # 拦常见删除/格式化拼写（rm -
 ppcat run "..." --trust-config          # 允许上级目录的配置执行 check / env_file / skills
 ppcat run "..." --confirm-tool edit     # 用之前问一声（终端里是 [y/N]，浏览器里是弹窗）
 ppcat run "..." --json                  # 结束时打印一个 JSON 对象（text/stop_reason/steps/cost/log），不流式输出
+ppcat run "..." --json-stream           # 每个事件一行 NDJSON（text/tool_call/tool_result/…/result），适合管道消费
 ppcat resume --last "继续"               # 续本工作区最近一个会话（不用手抄日志路径）
 ```
 
@@ -303,6 +304,7 @@ ppcat web                          # 浏览器里用，默认 8791
 ppcat doctor                          # 这台机器能跑什么
 ppcat run "看看这个项目是干什么的"     # 跑一轮
 ppcat run "讲讲 @src/app.py"           # @文件引用：把文件内容附在消息后面（最多 5 个、单文件 64KB、总 200KB）
+ppcat run "看看 @src/app.py:10-20"     # @行号范围：:10 单行、:10-20 几行、:10- 到末尾（大于 4MB 的文件不扫范围）
 ppcat replay <会话文件>                # 回放它每一步
 ```
 
@@ -534,7 +536,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：482 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：490 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -591,7 +593,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          482 个测试
+tests/          490 个测试
 bench/          性能基准
 ```
 

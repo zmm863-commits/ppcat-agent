@@ -3212,6 +3212,58 @@ class TestJsonOutputAndResumeLast(unittest.TestCase):
         self.assertIn("看第一眼", user_texts)
         self.assertIn("再看一眼", user_texts)
 
+    def test_json_stream_prints_one_object_per_event_and_ends_with_result(self) -> None:
+        ws = _tmpdir()
+        (ws / "a.txt").write_text("hi", encoding="utf-8")
+        code, out = self._run(
+            ["run", "看看工作区", "--provider", "demo", "--workspace", str(ws), "--json-stream"], ws
+        )
+        self.assertEqual(code, 0)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertGreaterEqual(len(lines), 3)
+        records = []
+        for line in lines:
+            try:
+                records.append(json.loads(line))
+            except ValueError as exc:
+                self.fail(f"stdout 里有非 JSON 行：{line!r} ({exc})")
+        self.assertTrue(all("type" in r and "data" in r for r in records))
+        types = [r["type"] for r in records]
+        self.assertIn("text", types)
+        self.assertIn("tool_call", types)
+        self.assertEqual(types[-1], "result")
+        result = records[-1]["data"]
+        self.assertEqual(result["stop_reason"], "stop")
+        self.assertIn("text", result)
+        self.assertTrue(Path(result["log"]).is_file())
+        self.assertEqual(sum(1 for r in records if r["type"] == "result"), 1)
+
+    def test_json_stream_on_resume_and_plain_mode_has_no_result_line(self) -> None:
+        ws = _tmpdir()
+        (ws / "a.txt").write_text("hi", encoding="utf-8")
+        code, _ = self._run(["run", "看第一眼", "--provider", "demo", "--workspace", str(ws)], ws)
+        self.assertEqual(code, 0)
+        code, out = self._run(
+            ["resume", "--last", "再看一眼", "--provider", "demo", "--workspace", str(ws), "--json-stream"], ws
+        )
+        self.assertEqual(code, 0)
+        records = [json.loads(line) for line in out.splitlines() if line.strip()]
+        self.assertTrue(all("type" in r and "data" in r for r in records))
+        self.assertEqual(records[-1]["type"], "result")
+        # 普通模式没有 result 行
+        code, out = self._run(["run", "看看", "--provider", "demo", "--workspace", str(ws)], ws)
+        self.assertEqual(code, 0)
+        self.assertNotIn('"type": "result"', out)
+
+    def test_json_and_json_stream_together_is_a_usage_error(self) -> None:
+        ws = _tmpdir()
+        (ws / "a.txt").write_text("hi", encoding="utf-8")
+        code, out = self._run(
+            ["run", "看看", "--provider", "demo", "--workspace", str(ws), "--json", "--json-stream"], ws
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out.strip(), "")
+
     def test_resume_without_a_log_or_last_is_a_usage_error(self) -> None:
         code, _ = self._run(["resume", "--provider", "demo", "--workspace", str(_tmpdir())], _tmpdir())
         self.assertEqual(code, 2)
@@ -3537,6 +3589,7 @@ class TestFileReferences(unittest.TestCase):
         # 按字节写死 LF：文本模式在 Windows 会写 CRLF，字节数（29）断言会跟着变。
         (self.ws / "src" / "app.py").write_bytes(b"def hello():\n    return 'hi'\n")
         (self.ws / "notes.md").write_text("# Notes\nline\n", encoding="utf-8")
+        (self.ws / "long.txt").write_text("".join(f"l{i}\n" for i in range(1, 11)), encoding="utf-8")
         (self.ws / "blob.bin").write_bytes(b"\x00\x01\x02secret")
         (self.outer / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
 
@@ -3638,6 +3691,73 @@ class TestFileReferences(unittest.TestCase):
         self.assertEqual(user.data.get("references"), ["src/app.py"])
         self.assertTrue(user.data["text"].startswith("Review @src/app.py"))
         self.assertIn("def hello():", user.data["text"])
+        log.close()
+
+    def test_a_line_range_attaches_only_that_slice(self) -> None:
+        text, attached = self._expand("看 @long.txt:3-5 这几行")
+        self.assertEqual(attached, ["long.txt:3-5"])
+        self.assertIn("--- long.txt:3-5 (3 lines,", text)
+        self.assertIn("--- end long.txt:3-5 ---", text)
+        for line in ("l3", "l4", "l5"):
+            self.assertIn(line + "\n", text)
+        self.assertNotIn("l1\n", text)
+        self.assertNotIn("l6\n", text)
+        self.assertIn("看 @long.txt:3-5 这几行", text, "原话与 @token 保留")
+
+    def test_single_line_open_and_clamped_ranges(self) -> None:
+        text, attached = self._expand("@long.txt:7")
+        self.assertEqual(attached, ["long.txt:7"])
+        self.assertIn("--- long.txt:7 (1 lines,", text)
+        self.assertIn("l7", text)
+        self.assertNotIn("l6\n", text)
+
+        text, attached = self._expand("@long.txt:8-")
+        self.assertEqual(attached, ["long.txt:8-10"])
+        self.assertIn("--- long.txt:8-10 (3 lines,", text)
+        self.assertIn("l10", text)
+
+        text, attached = self._expand("@long.txt:9-99")
+        self.assertEqual(attached, ["long.txt:9-10"], "结束行夹到文件末尾")
+        self.assertIn("--- long.txt:9-10 (2 lines,", text)
+
+    def test_out_of_bounds_and_malformed_ranges_are_left_alone(self) -> None:
+        text, attached = self._expand("看 @long.txt:11-12")
+        self.assertEqual(attached, [])
+        self.assertIn("@long.txt:11-12", text)
+        self.assertIn("line range out of bounds", text)
+        self.assertIn("file has 10 lines", text)
+
+        for message in ("@long.txt:5-2", "@long.txt:0", "@long.txt:0-3"):
+            same, attached = self._expand(message)
+            self.assertEqual(attached, [], message)
+            self.assertEqual(same, message, message)
+
+        same, attached = self._expand("@../secret.txt:1-2")
+        self.assertEqual(attached, [])
+        self.assertEqual(same, "@../secret.txt:1-2")
+
+    def test_ranges_and_whole_file_of_the_same_path_attach_independently(self) -> None:
+        text, attached = self._expand("@long.txt and @long.txt:1-2 and @long.txt:1-2 again")
+        self.assertEqual(attached, ["long.txt", "long.txt:1-2"],
+                         "整文件与两个不同范围各一份；同范围重复只一份")
+        self.assertIn("--- long.txt (10 lines,", text)
+        self.assertIn("--- long.txt:1-2 (2 lines,", text)
+
+    def test_line_range_is_recorded_in_the_log(self) -> None:
+        sessions = self.ws / ".ppcat" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        log = new_session(sessions / "s.jsonl", persona="p", model="t")
+        agent = Agent(
+            provider=MockProvider([Turn(text="ok")]),
+            tools=default_tools(self.ws),
+            log=log,
+        )
+        agent.run("看 @long.txt:3-5")
+        user = [e for e in log.events if e.kind == USER_MESSAGE][-1]
+        self.assertEqual(user.data.get("references"), ["long.txt:3-5"])
+        self.assertEqual(user.data.get("command"), None)
+        self.assertIn("l4", user.data["text"])
+        self.assertNotIn("l6\n", user.data["text"])
         log.close()
 
     def test_cli_run_with_an_at_reference_end_to_end(self) -> None:
