@@ -14,6 +14,7 @@ any piece without editing this file.
 from __future__ import annotations
 
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -309,6 +310,9 @@ class Agent:
         self._delegated_prompt = 0
         self._delegated_completion = 0
         self._delegated_tool_calls = 0
+        # Two `delegate` calls in one tool batch run on different threads; the
+        # counters and cost they add to must not lose an update.
+        self._delegate_lock = threading.Lock()
 
     # -- main entry ---------------------------------------------------------
 
@@ -322,6 +326,9 @@ class Agent:
         self._delegated_prompt = 0
         self._delegated_completion = 0
         self._delegated_tool_calls = 0
+        # Two `delegate` calls in one tool batch run on different threads; the
+        # counters and cost they add to must not lose an update.
+        self._delegate_lock = threading.Lock()
         command_name: str | None = None
         references: list[str] = []
         if message is not None and message.strip():
@@ -875,6 +882,17 @@ class Agent:
 
         return run_delegate(self, prompt)
 
+    def _record_delegated(
+        self, prompt_tokens: int, completion_tokens: int, tool_calls: int, cost_usd: float
+    ) -> None:
+        """Add a sub-agent's spend. Called by delegate.run_delegate (from the
+        tool's worker thread, possibly two at once), so it takes the lock."""
+        with self._delegate_lock:
+            self._delegated_prompt += int(prompt_tokens or 0)
+            self._delegated_completion += int(completion_tokens or 0)
+            self._delegated_tool_calls += int(tool_calls or 0)
+            self.cost_usd += float(cost_usd or 0.0)
+
     def _take_delegated(self) -> tuple[int, int, int]:
         values = (
             self._delegated_prompt,
@@ -884,6 +902,9 @@ class Agent:
         self._delegated_prompt = 0
         self._delegated_completion = 0
         self._delegated_tool_calls = 0
+        # Two `delegate` calls in one tool batch run on different threads; the
+        # counters and cost they add to must not lose an update.
+        self._delegate_lock = threading.Lock()
         return values
 
     def _end(

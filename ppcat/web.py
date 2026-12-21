@@ -356,6 +356,7 @@ class Hub:
         mcp: list[str] | None = None,
         checkpoint: bool = True,
         delegate: bool = True,
+        delegate_persona: str = "",
         max_cost: float | None = None,
         price_in: float | None = None,
         price_out: float | None = None,
@@ -386,6 +387,7 @@ class Hub:
         # session's registry: a server per session would spawn N copies of npx.
         self.checkpoint = checkpoint
         self.delegate = delegate
+        self.delegate_persona = delegate_persona or ""
         self.mcp_clients: list[Any] = []
         if mcp:
             from .mcp import start_all
@@ -563,7 +565,7 @@ class Hub:
         if self.delegate:
             from .delegate import register_delegate_tool
 
-            register_delegate_tool(tools)
+            register_delegate_tool(tools, persona=self.delegate_persona)
         if self.checkpoint and session_key:
             from .checkpoint import checkpoint_dir_for
             from .plat import data_dir as _data_dir
@@ -1468,6 +1470,7 @@ def serve(
     mcp: list[str] | None = None,
     checkpoint: bool = True,
     delegate: bool = True,
+    delegate_persona: str = "",
     max_cost: float | None = None,
     price_in: float | None = None,
     price_out: float | None = None,
@@ -1508,6 +1511,7 @@ def serve(
         mcp=mcp,
         checkpoint=checkpoint,
         delegate=delegate,
+        delegate_persona=delegate_persona,
         max_cost=max_cost,
         price_in=price_in,
         price_out=price_out,

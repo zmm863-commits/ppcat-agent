@@ -78,6 +78,15 @@ provider/cancel/剩余 max_cost/同价格，完成后的 token、工具调用数
 [docs/开发周期-0.15.0-20261221.md](docs/开发周期-0.15.0-20261221.md)。
 已知边界：子抛错时已花 token 可能未入父账；子不能写/跑 bash/用插件；子提示不可定制；无并发 delegate 专项测试。
 
+## 2.53 0.16.0（2026-12-21）子 agent 收尾
+
+`delegate`：失败也记账（子 `Agent.run` 抛错时从子日志取已花用量与 cost 入父账再 re-raise）；子提示可配
+（`--delegate-persona` / `delegate_persona` / `Hub(delegate_persona=…)`，只换提示不换只读工具集）；同批并发
+两个 delegate（子日志 001/002 用锁内 O_EXCL 原子占位、父计数加锁 `Agent._record_delegated`）；子事件以 `subagent` kind 转发到父
+事件流（`--json-stream` 可见，普通终端静默、Web 忽略）。记录见
+[docs/开发周期-0.16.0-20261221.md](docs/开发周期-0.16.0-20261221.md)。
+仍未做：子 agent 不能写/跑 bash/用插件、工具集不可配、子步数固定 8、子无独立模型/价格、子事件不进日志。
+
 ## 2.5 外部审计留下的问题
 
 四轮外部审计都已核实并处理，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)

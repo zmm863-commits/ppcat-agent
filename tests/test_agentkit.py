@@ -3797,6 +3797,8 @@ class _UsageScriptProvider:
 
         self.calls += 1
         item = self.script.pop(0) if self.script else {"text": "(script ended)"}
+        if item.get("raise"):
+            raise ProviderError(str(item["raise"]))
         usage = Usage(prompt_tokens=self.usage[0], completion_tokens=self.usage[1])
         if item.get("tool_calls"):
             for call in item["tool_calls"]:
@@ -3810,6 +3812,54 @@ class _UsageScriptProvider:
         if item.get("text"):
             yield TextDelta(text=item["text"])
         yield Done(reason=item.get("reason") or "stop", usage=usage)
+
+
+class _RoutedDelegateProvider:
+    """并发安全的脚本 provider：user 消息以 TASK-A/B 开头是子会话，其余是父会话。"""
+
+    name = "routed"
+
+    def __init__(self, usage=(100, 10)):
+        import threading
+
+        self.usage = usage
+        self._lock = threading.Lock()
+        self.calls = 0
+        self._n = {"parent": 0, "TASK-A": 0, "TASK-B": 0}
+
+    def stream(self, messages, tools):
+        from ppcat.provider import Done, TextDelta, ToolCallComplete, Usage
+
+        import time as _time
+
+        task = "parent"
+        for message in messages:
+            if message.get("role") == "user":
+                content = message.get("content") or ""
+                if isinstance(content, str) and content.startswith("TASK-"):
+                    task = content[:6]
+                    break
+        with self._lock:
+            self.calls += 1
+            self._n[task] += 1
+            n = self._n[task]
+        usage = Usage(prompt_tokens=self.usage[0], completion_tokens=self.usage[1])
+        if task != "parent":
+            if n == 1:
+                _time.sleep(0.02)      # 拉宽窗口，让两个子任务真的重叠
+                yield ToolCallComplete(id=f"{task[-1]}1", name="list_dir", arguments={"path": "."})
+                yield Done(reason="tool_calls", usage=usage)
+                return
+            yield TextDelta(text=f"{task} answer")
+            yield Done(reason="stop", usage=usage)
+            return
+        if n == 1:
+            yield ToolCallComplete(id="d1", name="delegate", arguments={"prompt": "TASK-A find a"})
+            yield ToolCallComplete(id="d2", name="delegate", arguments={"prompt": "TASK-B find b"})
+            yield Done(reason="tool_calls", usage=usage)
+            return
+        yield TextDelta(text="done")
+        yield Done(reason="stop", usage=usage)
 
 
 class TestDelegateSubagent(unittest.TestCase):
@@ -3973,6 +4023,140 @@ class TestDelegateSubagent(unittest.TestCase):
         ])[0]
         self.assertTrue(result.is_error)
         self.assertIn("prompt", result.content)
+
+    def test_a_failing_child_is_still_paid_for(self) -> None:
+        provider = _UsageScriptProvider([
+            {"tool_calls": [{"id": "d1", "name": "delegate", "arguments": {"prompt": "explode"}}]},
+            {"tool_calls": [{"id": "l1", "name": "list_dir", "arguments": {"path": "."}}]},
+            {"raise": "child provider blew up"},
+            {"text": "parent recovered"},
+        ])
+        agent = self._agent(provider, price_in=1.0, price_out=2.0)
+        result = agent.run("go")
+        self.assertEqual(result.text, "parent recovered")
+        self.assertEqual(result.stop_reason, "stop")
+        self.assertEqual(provider.calls, 4)
+        children = self._child_logs()
+        self.assertEqual(len(children), 1)
+        child = [
+            json.loads(line)
+            for line in children[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        child_end = next(e for e in child if e["kind"] == "loop.end")
+        self.assertEqual(child_end["data"]["reason"], "error")
+        self.assertEqual(child_end["data"]["prompt_tokens"], 100, "失败前第一步的用量在子日志里")
+        delegate_result = next(
+            e for e in self._parent_events()
+            if e["kind"] == "tool.result" and e["data"]["name"] == "delegate"
+        )
+        self.assertTrue(delegate_result["data"]["is_error"], delegate_result["data"])
+        self.assertIn("child provider blew up", delegate_result["data"]["content"])
+        # 父 2 次 + 子成功的那 1 次 = 300/30；失败那一步 provider 没给 usage
+        self.assertEqual(result.prompt_tokens, 300)
+        self.assertEqual(result.completion_tokens, 30)
+        self.assertEqual(result.tool_calls, 2, "父 delegate 1 + 子 list_dir 1")
+        self.assertAlmostEqual(
+            result.cost_usd, 3 * (100 * 1.0 + 10 * 2.0) / 1_000_000, places=9
+        )
+
+    def test_custom_persona_replaces_the_default_child_prompt(self) -> None:
+        tools2 = default_tools(self.ws)
+        register_delegate_tool(tools2, persona="ONLY ANSWER YES OR NO")
+        provider = _UsageScriptProvider([
+            {"tool_calls": [{"id": "d1", "name": "delegate", "arguments": {"prompt": "is it?"}}]},
+            {"text": "yes"},
+            {"text": "done"},
+        ])
+        agent = Agent(provider=provider, tools=tools2, log=self.log)
+        result = agent.run("go")
+        self.assertEqual(result.text, "done")
+        children = self._child_logs()
+        self.assertEqual(len(children), 1)
+        child = [
+            json.loads(line)
+            for line in children[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        system = next(e for e in child if e["kind"] == "session.start")["data"]["system"]
+        self.assertIn("ONLY ANSWER YES OR NO", system)
+        self.assertNotIn("read-only exploration sub-agent", system)
+
+    def test_two_delegates_in_one_batch_each_get_a_log_and_are_all_counted(self) -> None:
+        provider = _RoutedDelegateProvider()
+        agent = self._agent(provider, price_in=1.0, price_out=2.0)
+        result = agent.run("go")
+        self.assertEqual(result.text, "done")
+        self.assertEqual(provider.calls, 6, "父 2 + 子 A 2 + 子 B 2")
+        children = self._child_logs()
+        self.assertEqual([p.name for p in children], ["001.jsonl", "002.jsonl"])
+        tasks = []
+        for path in children:
+            events = [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            tasks.append(next(e for e in events if e["kind"] == "user.message")["data"]["text"])
+            self.assertTrue(any(e["kind"] == "loop.end" for e in events))
+        self.assertEqual(sorted(tasks), ["TASK-A find a", "TASK-B find b"])
+        self.assertEqual(result.prompt_tokens, 600)
+        self.assertEqual(result.completion_tokens, 60)
+        self.assertEqual(result.tool_calls, 4, "父 2 个 delegate + 两子各 1 次 list_dir")
+        self.assertAlmostEqual(
+            result.cost_usd, 6 * (100 * 1.0 + 10 * 2.0) / 1_000_000, places=9
+        )
+        contents = [
+            e["data"]["content"]
+            for e in self._parent_events()
+            if e["kind"] == "tool.result" and e["data"]["name"] == "delegate"
+        ]
+        self.assertEqual(len(contents), 2)
+        self.assertTrue(any("TASK-A answer" in c for c in contents))
+        self.assertTrue(any("TASK-B answer" in c for c in contents))
+
+    def test_subagent_events_are_forwarded_to_the_parent_sink(self) -> None:
+        seen = []
+        provider = _UsageScriptProvider([
+            {"tool_calls": [{"id": "d1", "name": "delegate", "arguments": {"prompt": "peek"}}]},
+            {"tool_calls": [{"id": "l1", "name": "list_dir", "arguments": {"path": "."}}]},
+            {"text": "child answer"},
+            {"text": "done"},
+        ])
+        agent = Agent(
+            provider=provider,
+            tools=self.tools,
+            log=self.log,
+            on_event=lambda kind, data: seen.append((kind, data)),
+        )
+        agent.run("go")
+        subs = [data for kind, data in seen if kind == "subagent"]
+        self.assertTrue(subs, "子事件应以 subagent 事件转到父 sink")
+        self.assertIn("tool_call", [d["event"] for d in subs])
+        self.assertEqual(len({d["log"] for d in subs}), 1)
+        self.assertTrue(all(d["task"] == "peek" for d in subs))
+        self.assertIn("text", [kind for kind, _ in seen], "父自己的 text 事件照旧")
+
+    def test_child_log_numbers_are_reserved_atomically(self) -> None:
+        from ppcat.delegate import _next_child_log
+
+        first = _next_child_log(self.parent_log_path)
+        second = _next_child_log(self.parent_log_path)
+        self.assertEqual((first.name, second.name), ("001.jsonl", "002.jsonl"))
+        self.assertTrue(first.is_file() and second.is_file(),
+                        "编号在返回前就占住了（锁内 O_EXCL 建文件），不是只算了个数")
+
+    def test_cli_forwards_delegate_persona_to_the_registry(self) -> None:
+        from types import SimpleNamespace
+        from ppcat.cli import _wire_delegate
+
+        tools = default_tools(self.ws)
+        _wire_delegate(SimpleNamespace(delegate=True, delegate_persona="CUSTOM PROMPT"), tools)
+        self.assertEqual(tools.delegate_persona, "CUSTOM PROMPT")
+        self.assertIn("delegate", tools.names())
+        tools2 = default_tools(self.ws)
+        _wire_delegate(SimpleNamespace(delegate=False, delegate_persona="CUSTOM PROMPT"), tools2)
+        self.assertNotIn("delegate", tools2.names())
 
 
 # --- 11f3. MCP：接上社区的工具生态 -----------------------------------------

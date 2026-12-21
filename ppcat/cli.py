@@ -130,6 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="do not expose the read-only `delegate` sub-agent tool",
         )
         p.add_argument(
+            "--delegate-persona",
+            default="",
+            metavar="TEXT",
+            help="replace the read-only sub-agent's system prompt (default: the built-in explorer prompt)",
+        )
+        p.add_argument(
             "--mcp",
             action="append",
             default=[],
@@ -654,7 +660,7 @@ def _wire_delegate(args: argparse.Namespace, tools) -> None:
         return
     from .delegate import register_delegate_tool
 
-    register_delegate_tool(tools)
+    register_delegate_tool(tools, persona=str(getattr(args, "delegate_persona", "") or ""))
 
 
 def _apply_mcp(args: argparse.Namespace, tools, workspace: Path) -> list:
@@ -1709,6 +1715,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         mcp=list(getattr(args, "mcp", []) or []),
         checkpoint=getattr(args, "checkpoint", True),
         delegate=getattr(args, "delegate", True),
+        delegate_persona=getattr(args, "delegate_persona", "") or "",
         host=args.host,
         port=args.port,
         skills_dir=args.skills,

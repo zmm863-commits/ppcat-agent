@@ -18,20 +18,29 @@ context and returns only the answer. This one is deliberately narrow:
   session lists do not mistake it for a top-level session). The parent log
   keeps the delegate call, the returned answer and the child log path -- one
   truth, with a pointer.
-* **silent in the event stream**: child text/tool events do not go to the
-  parent's sink; the parent's `tool_call` / `tool_result` events already show
-  the delegate call and its returned answer. The child log has everything.
+* **visible but prefixed in the event stream**: child events are forwarded to
+  the parent's sink as one `subagent` event per child event
+  (`{"task", "event", "data", "log"}` -- e.g. `--json-stream` consumers see
+  `{"type": "subagent", ...}`). The plain CLI sink ignores that kind; the web
+  UI leaves unknown kinds alone; the child log has the full detail.
 * The child does not see the parent's conversation; it gets only the prompt.
-
-Known limit: if the child raises before finishing (provider error), the
-tokens it already spent are not added to the parent's accounting; the child
-log still has whatever was recorded. A completed child (any stop reason) is
-always accounted.
+* **failure is paid for too**: if the child raises mid-run (provider error,
+  crash), `run()` has already written what it spent into the child log's
+  `loop.end`; the parent's totals get those tokens and the child cost before
+  the error is re-raised to the tool result. So "spent" is never silently lost.
+* **persona can be replaced**: set `delegate_persona` on the registry (CLI
+  `--delegate-persona`, config `delegate_persona`, web Hub option) to put a
+  project-specific instruction where the default read-only-explorer prompt
+  would be. The tool list stays the same -- the persona cannot add writes.
+* **two delegates may run at once** (same tool batch): each gets its own
+  child log number (lock-protected), and parent counters are added under the
+  agent's delegate lock.
 """
 # SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -47,13 +56,17 @@ You can read files and search the workspace (read_file, list_dir, glob, grep). Y
 Be concise and specific: cite the file paths (and line numbers where useful) you rely on. Finish with the answer itself; do not ask follow-up questions. If something cannot be determined from the workspace, say what you checked and what remains unknown."""
 
 _LOCK = threading.Lock()
+_EMIT_LOCK = threading.Lock()
 
 
-def register_delegate_tool(registry) -> None:
+def register_delegate_tool(registry, persona: str = "") -> None:
     """Expose `delegate`. Idempotent; needs the registry's delegate_runner,
-    which Agent.__init__ binds to the current agent on every construction."""
+    which Agent.__init__ binds to the current agent on every construction.
+    `persona` replaces the default read-only-explorer prompt for children."""
     from .tools import Tool
 
+    if persona:
+        registry.delegate_persona = str(persona).strip()
     if "delegate" in registry.names():
         return
 
@@ -94,15 +107,28 @@ def register_delegate_tool(registry) -> None:
 
 
 def _next_child_log(parent_log: Path) -> Path:
+    """Reserve the next child log path. The number is only half the job: two
+    delegates in one tool batch run on different threads, and if the file is
+    created after the lock is released they both pick 001 (the second child
+    then dies on the session lock). So create the empty file with O_EXCL while
+    still holding the lock -- that also makes numbering safe across processes.
+    """
     base = parent_log.parent / f"{parent_log.stem}.delegates"
     with _LOCK:
         base.mkdir(parents=True, exist_ok=True)
-        used: list[int] = []
-        for child in base.glob("*.jsonl"):
-            if child.stem.isdigit():
-                used.append(int(child.stem))
-        index = (max(used) if used else 0) + 1
-        return base / f"{index:03d}.jsonl"
+        while True:
+            used: list[int] = []
+            for child in base.glob("*.jsonl"):
+                if child.stem.isdigit():
+                    used.append(int(child.stem))
+            index = (max(used) if used else 0) + 1
+            path = base / f"{index:03d}.jsonl"
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                continue               # another process took the number; re-scan
+            os.close(fd)
+            return path
 
 
 def run_delegate(parent, prompt: str) -> str:
@@ -129,7 +155,25 @@ def run_delegate(parent, prompt: str) -> str:
         tool = full.get(name)
         if tool is not None:
             child_tools.add(tool)
-    child_log = new_session(child_log_path, _CHILD_PERSONA, model="delegate")
+    persona = str(getattr(parent.tools, "delegate_persona", "") or "").strip() or _CHILD_PERSONA
+
+    def forward(kind: str, data: dict) -> None:
+        """Child events -> one `subagent` event on the parent's sink.
+        Serialized (two children can run at once) and best-effort: a broken
+        event sink must not turn into a failed child."""
+        record = {
+            "task": prompt[:120],
+            "event": kind,
+            "data": data,
+            "log": str(child_log_path),
+        }
+        with _EMIT_LOCK:
+            try:
+                parent.on_event("subagent", record)
+            except Exception:       # noqa: BLE001 - the stream is not the work
+                pass
+
+    child_log = new_session(child_log_path, persona, model="delegate")
     child = Agent(
         provider=parent.provider,
         tools=child_tools,
@@ -137,9 +181,7 @@ def run_delegate(parent, prompt: str) -> str:
         max_steps=_MAX_CHILD_STEPS,
         token_limit=parent.token_limit,
         cancel=parent.cancel,
-        # Silent: the parent's tool_call/tool_result carry the summary; the
-        # child's own events live in its log.
-        on_event=None,
+        on_event=forward,
         auto_summarize=False,
         max_cost=remaining,
         price_in=parent.price_in,
@@ -148,6 +190,25 @@ def run_delegate(parent, prompt: str) -> str:
     started = time.monotonic()
     try:
         result = child.run(prompt)
+    except BaseException:
+        # The child failed mid-run. Agent.run() has already written loop.end
+        # (with the tokens spent so far) into the child log and re-raised;
+        # account for that before letting the error become a tool result.
+        spent_p = spent_c = spent_tools = 0
+        try:
+            for event in child_log.events:
+                if event.kind == "assistant.message":
+                    usage = event.data.get("usage") or {}
+                    spent_p += int(usage.get("prompt_tokens") or 0)
+                    spent_c += int(usage.get("completion_tokens") or 0)
+                    spent_tools += len(event.data.get("tool_calls") or [])
+                elif event.kind == "loop.end":
+                    spent_p = int(event.data.get("prompt_tokens") or spent_p)
+                    spent_c = int(event.data.get("completion_tokens") or spent_c)
+        except Exception:           # noqa: BLE001 - never mask the real error
+            pass
+        parent._record_delegated(spent_p, spent_c, spent_tools, child.cost_usd)
+        raise
     finally:
         child_log.close()
     secs = time.monotonic() - started
@@ -155,10 +216,9 @@ def run_delegate(parent, prompt: str) -> str:
     # Same budget: a child that ran to a stop reason is added to the parent's
     # totals. The parent loop folds these into its token / tool-call counts
     # right after the batch that contained this call (see loop._take_delegated).
-    parent.cost_usd += result.cost_usd
-    parent._delegated_prompt += int(result.prompt_tokens or 0)
-    parent._delegated_completion += int(result.completion_tokens or 0)
-    parent._delegated_tool_calls += int(result.tool_calls or 0)
+    parent._record_delegated(
+        result.prompt_tokens, result.completion_tokens, result.tool_calls, result.cost_usd
+    )
 
     answer = (result.text or "").strip() or "(no answer)"
     return (

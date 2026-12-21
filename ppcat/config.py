@@ -60,6 +60,7 @@ _KEYS: dict[str, tuple[str, type]] = {
     "mcp": ("mcp", list),
     "checkpoint": ("checkpoint", bool),
     "delegate": ("delegate", bool),
+    "delegate_persona": ("delegate_persona", str),
     "deny_tools": ("deny_tool", list),
     "confirm_tools": ("confirm_tool", list),
     "block_dangerous": ("block_dangerous", bool),

@@ -10,7 +10,7 @@
 
 ## 它现在是什么
 
-内核四文件（事件/日志/循环/预算）**1,817 行**，整个包 **13,168 行**（`find ppcat -name '*.py' | xargs wc -l` 可复现），**只用 Python 标准库**，Python 3.9 起。
+内核四文件（事件/日志/循环/预算）**1,838 行**，整个包 **13,168 行**（`find ppcat -name '*.py' | xargs wc -l` 可复现），**只用 Python 标准库**，Python 3.9 起。
 
 | 已经有 | 还没有（等你来加） |
 |---|---|
@@ -30,7 +30,7 @@
 | `ppcat run --json` 输出一个结果对象、`--json-stream` 逐事件 NDJSON（最后一条是 `result`）；`ppcat resume --last` 续最近一个会话 | |
 | 检查点/回退：`write_file`/`edit` 每次改前留一版，`ppcat restore` 退回会话开始前或第 K 次写入之前（`--to`），可 `--list` / `--purge` | |
 | `@文件` 引用：`@src/app.py` 或行号范围 `@src/app.py:10-20` / `:10` / `:10-`，内容附在消息后面一起给模型（邮箱里的 `@` 不误触；目录/越界/二进制/超大跳过并说明） | |
-| 只读子 agent：`delegate` 工具把「找东西 / 看代码」交给只读小循环，答案回父；子日志单独落盘、用量并入父账（`--no-delegate` 关） | |
+| 只读子 agent：`delegate` 工具把「找东西 / 看代码」交给只读小循环，答案回父；子日志单独落盘、用量并入父账，失败也记账；`--delegate-persona` 换子提示、`--no-delegate` 关 | |
 | 改完一条命令提交（`ppcat commit`） | 发布到 PyPI |
 | 设备模式：相机触发 + 会说会转头（`ppcat device`） | |
 | 接 XR-ESP32S3 视觉模块：板端识别（人脸/颜色/二维码）直接进提示词、车体能走能转（`ppcat/xr.py`） | |
@@ -239,13 +239,16 @@ ppcat run "..." --no-delegate                          # 关掉子 agent
 - `delegate` 是**只读**子任务：子 agent 只有 `read_file` / `list_dir` / `glob` / `grep` 四件工具，
   不能改文件、不能跑 shell、不能用插件/MCP、也不能再派子 agent（不递归）。
 - 它有自己的日志（`.ppcat/sessions/<父会话>.delegates/001.jsonl`，普通会话格式）和独立上下文，
-  只拿到你给的那一个问题；父日志记下调用、答案与子日志路径。子 agent 的事件不进父的事件流
-  （`--json-stream` 只出父的 `tool_call` / `tool_result`）。
+  只拿到你给的那一个问题；父日志记下调用、答案与子日志路径。子 agent 的事件会以 `subagent` 事件
+  转到父的事件流（`--json-stream` 里是 `{"type": "subagent", "data": {"task", "event", "data", "log"}}`；
+  普通终端静默、Web 忽略未知 kind），细节在子日志。
 - **同一份预算**：子用父的 provider、取消令牌、剩余 `max_cost` 与同一套价格；子完成后的 token 数、
-  工具调用数与花费都并进父的总账，`--max-cost` 与 `ppcat report` 覆盖两个循环。子走完任何 stop 原因都会入账；
-  子中途抛错时已花 token 可能没入父账（子日志里有记录）。
-- 子任务最多 8 步、不做自动摘要；子提示是「只读探索：给出简洁答案并引用文件/行号」。
-- 打开 `ppcat.toml` 里的 `delegate = false` 也可全局关掉。
+  工具调用数与花费都并进父的总账，`--max-cost` 与 `ppcat report` 覆盖两个循环。**失败也记账**：
+  子中途出错时，子日志 `loop.end` 里已记下花掉的 token，父先收下这笔再把错误交给模型。
+- 同一批工具调用里可以并发两个 `delegate`：各自子日志按 `001`、`002` 编号，父的计数用锁保护。
+- 子任务最多 8 步、不做自动摘要；子提示默认是「只读探索：给出简洁答案并引用文件/行号」。
+  `--delegate-persona TEXT` 或 `ppcat.toml` 的 `delegate_persona = "…"` 可换成你自己的（子工具集不变，仍是只读四件）。
+- `--no-delegate` 或 `ppcat.toml` 里的 `delegate = false` 可全局关掉。
 
 ---
 
@@ -555,7 +558,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：496 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：502 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -612,7 +615,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          496 个测试
+tests/          502 个测试
 bench/          性能基准
 ```
 
