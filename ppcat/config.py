@@ -59,6 +59,7 @@ _KEYS: dict[str, tuple[str, type]] = {
     # nothing ever read, so `deny_tools = ["bash"]` was silently dead config.
     "mcp": ("mcp", list),
     "checkpoint": ("checkpoint", bool),
+    "delegate": ("delegate", bool),
     "deny_tools": ("deny_tool", list),
     "confirm_tools": ("confirm_tool", list),
     "block_dangerous": ("block_dangerous", bool),

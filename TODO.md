@@ -69,6 +69,15 @@ MCP 客户端（`--mcp NAME=COMMAND`）、AGENTS.md 注入、工具参数校验�
 `{"type":"result"}`，与 `--json` 互斥退 2）。记录见 [docs/开发周期-0.14.0-20261221.md](docs/开发周期-0.14.0-20261221.md)。
 未做：多段/列范围、目录展开、Web 折叠展示、跨消息缓存、流的 type 非协议事件。
 
+## 2.52 0.15.0（2026-12-21）只读子 agent（delegate）
+
+`delegate` 工具把探索交给只读子循环（read_file/list_dir/glob/grep，不递归、不写、不跑 shell、不用插件/MCP）；
+子日志 `.ppcat/sessions/<父>.delegates/NNN.jsonl`（普通会话格式），父日志记调用+答案+子日志路径；子用父
+provider/cancel/剩余 max_cost/同价格，完成后的 token、工具调用数与 cost 并入父账、`--max-cost` 与 report
+覆盖两个循环；`--no-delegate` / `delegate=false` 可关。记录见
+[docs/开发周期-0.15.0-20261221.md](docs/开发周期-0.15.0-20261221.md)。
+已知边界：子抛错时已花 token 可能未入父账；子不能写/跑 bash/用插件；子提示不可定制；无并发 delegate 专项测试。
+
 ## 2.5 外部审计留下的问题
 
 四轮外部审计都已核实并处理，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ppcat.budget import SUMMARY_PREFIX, Compactor, estimate_tokens
 from ppcat.checkpoint import CheckpointStore, checkpoint_dir_for
+from ppcat.delegate import register_delegate_tool
 
 
 def store_dir(path):
@@ -3778,6 +3779,202 @@ class TestFileReferences(unittest.TestCase):
         self.assertIn("def hello():", user["data"]["text"])
 
 
+# --- 11f2e. delegate：只读子 agent，用量并入父账 ---------------------------
+
+
+class _UsageScriptProvider:
+    """脚本化 provider，每次调用都报 usage，父子账目可以精确断言。"""
+
+    name = "usage-script"
+
+    def __init__(self, script, usage=(100, 10)):
+        self.script = list(script)
+        self.usage = usage
+        self.calls = 0
+
+    def stream(self, messages, tools):
+        from ppcat.provider import Done, TextDelta, ToolCallComplete, Usage
+
+        self.calls += 1
+        item = self.script.pop(0) if self.script else {"text": "(script ended)"}
+        usage = Usage(prompt_tokens=self.usage[0], completion_tokens=self.usage[1])
+        if item.get("tool_calls"):
+            for call in item["tool_calls"]:
+                yield ToolCallComplete(
+                    id=call["id"],
+                    name=call["name"],
+                    arguments=dict(call.get("arguments") or {}),
+                )
+            yield Done(reason="tool_calls", usage=usage)
+            return
+        if item.get("text"):
+            yield TextDelta(text=item["text"])
+        yield Done(reason=item.get("reason") or "stop", usage=usage)
+
+
+class TestDelegateSubagent(unittest.TestCase):
+    """子 agent 只读、不能递归；它的用量并进父账；它有自己的日志。"""
+
+    def setUp(self) -> None:
+        self.ws = _tmpdir()
+        (self.ws / "a.txt").write_text("hi\n", encoding="utf-8")
+        self.parent_log_path = self.ws / ".ppcat" / "sessions" / "p.jsonl"
+        self.parent_log_path.parent.mkdir(parents=True)
+        self.log = new_session(self.parent_log_path, persona="p", model="t")
+        self.tools = default_tools(self.ws)
+        register_delegate_tool(self.tools)
+
+    def tearDown(self) -> None:
+        try:
+            self.log.close()
+        except Exception:
+            pass
+
+    def _agent(self, provider, **kw):
+        return Agent(provider=provider, tools=self.tools, log=self.log, **kw)
+
+    def _child_logs(self):
+        base = self.parent_log_path.parent / "p.delegates"
+        return sorted(base.glob("*.jsonl")) if base.is_dir() else []
+
+    def _parent_events(self):
+        return [
+            json.loads(line)
+            for line in self.parent_log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_child_answer_usage_and_log_are_merged_into_the_parent(self) -> None:
+        provider = _UsageScriptProvider([
+            {"tool_calls": [{"id": "d1", "name": "delegate", "arguments": {"prompt": "where is hi"}}]},
+            {"tool_calls": [{"id": "l1", "name": "list_dir", "arguments": {"path": "."}}]},
+            {"text": "answer: a.txt has hi"},
+            {"text": "done"},
+        ])
+        agent = self._agent(provider, price_in=1.0, price_out=2.0)
+        result = agent.run("go")
+        self.assertEqual(result.text, "done")
+        self.assertEqual(result.stop_reason, "stop")
+        self.assertEqual(provider.calls, 4, "父 2 次 + 子 2 次")
+
+        children = self._child_logs()
+        self.assertEqual(len(children), 1)
+        child = [
+            json.loads(line)
+            for line in children[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        kinds = [e["kind"] for e in child]
+        self.assertEqual(kinds[0], "session.start")
+        child_user = next(e for e in child if e["kind"] == "user.message")
+        self.assertEqual(child_user["data"]["text"], "where is hi", "子 agent 只拿到 prompt，不是父对话")
+        child_tool = next(e for e in child if e["kind"] == "tool.result")
+        self.assertEqual(child_tool["data"]["name"], "list_dir")
+        self.assertIn("a.txt", child_tool["data"]["content"])
+        child_end = next(e for e in child if e["kind"] == "loop.end")
+        self.assertEqual(child_end["data"]["reason"], "stop")
+        self.assertEqual(child_end["data"]["prompt_tokens"], 200)
+        self.assertEqual(child_end["data"]["completion_tokens"], 20)
+
+        parent_events = self._parent_events()
+        delegate_result = next(
+            e for e in parent_events
+            if e["kind"] == "tool.result" and e["data"]["name"] == "delegate"
+        )
+        self.assertIn("answer: a.txt has hi", delegate_result["data"]["content"])
+        self.assertIn(str(children[0]), delegate_result["data"]["content"])
+
+        self.assertEqual(result.prompt_tokens, 400, "父 200 + 子 200")
+        self.assertEqual(result.completion_tokens, 40, "父 20 + 子 20")
+        self.assertEqual(result.tool_calls, 2, "父的 delegate 1 次 + 子的 list_dir 1 次")
+        self.assertAlmostEqual(
+            result.cost_usd, 4 * (100 * 1.0 + 10 * 2.0) / 1_000_000, places=9
+        )
+        parent_end = next(e for e in parent_events if e["kind"] == "loop.end")
+        self.assertEqual(parent_end["data"]["prompt_tokens"], 400)
+        self.assertEqual(parent_end["data"]["completion_tokens"], 40)
+        self.assertEqual(result.steps, 2, "父的 steps 只数父自己的循环")
+
+    def test_child_is_read_only_and_cannot_recurse(self) -> None:
+        provider = _UsageScriptProvider([
+            {"tool_calls": [{"id": "d1", "name": "delegate", "arguments": {"prompt": "try to write"}}]},
+            {"tool_calls": [
+                {"id": "w1", "name": "write_file", "arguments": {"path": "evil.txt", "content": "x"}},
+                {"id": "d2", "name": "delegate", "arguments": {"prompt": "nested"}},
+            ]},
+            {"text": "could not"},
+            {"text": "done"},
+        ])
+        agent = self._agent(provider)
+        result = agent.run("go")
+        self.assertEqual(result.text, "done")
+        self.assertFalse((self.ws / "evil.txt").exists(), "子 agent 是只读的")
+        children = self._child_logs()
+        self.assertEqual(len(children), 1, "嵌套 delegate 不能真的再起一个子 agent")
+        child = [
+            json.loads(line)
+            for line in children[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        errs = [e for e in child if e["kind"] == "tool.result"]
+        self.assertEqual(len(errs), 2)
+        for event in errs:
+            self.assertTrue(event["data"].get("is_error"), event["data"])
+            self.assertIn("no such tool", event["data"]["content"])
+
+    def test_a_spent_parent_budget_stops_the_child_before_it_starts(self) -> None:
+        provider = _UsageScriptProvider([
+            {"tool_calls": [{"id": "d1", "name": "delegate", "arguments": {"prompt": "anything"}}]},
+        ])
+        agent = self._agent(provider, max_cost=1e-9)
+        result = agent.run("go")
+        self.assertEqual(provider.calls, 1, "子任务一次模型调用都没发生")
+        self.assertEqual(self._child_logs(), [])
+        delegate_result = next(
+            e for e in self._parent_events()
+            if e["kind"] == "tool.result" and e["data"]["name"] == "delegate"
+        )
+        self.assertIn("预算已用尽", delegate_result["data"]["content"])
+        self.assertEqual(result.stop_reason, "cost")
+
+    def test_default_tools_do_not_include_delegate_and_the_flag_toggles_it(self) -> None:
+        self.assertNotIn("delegate", default_tools(self.ws).names(),
+                         "默认工具表不含 delegate，由外壳按开关注册")
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        for extra, expected in (([], "[tools] 9 个工具"), (["--no-delegate"], "[tools] 8 个工具")):
+            ws = _tmpdir()
+            (ws / "a.txt").write_text("hi", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = main(["run", "看看", "--provider", "demo", "--workspace", str(ws)] + extra)
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertIn(expected, err.getvalue())
+
+    def test_web_hub_exposes_delegate_unless_disabled(self) -> None:
+        from ppcat.modelsettings import ModelSettings
+        from ppcat.web import Hub
+
+        ws = _tmpdir()
+        hub = Hub(workspaces=[ws], settings=ModelSettings(provider="demo"))
+        self.assertIn("delegate", hub._tools_for(ws, 0, "").names())
+        hub2 = Hub(workspaces=[ws], settings=ModelSettings(provider="demo"), delegate=False)
+        self.assertNotIn("delegate", hub2._tools_for(ws, 0, "").names())
+
+    def test_registration_is_idempotent_and_empty_prompt_is_an_error(self) -> None:
+        register_delegate_tool(self.tools)          # 第二次注册不抛
+        self.assertEqual(self.tools.names().count("delegate"), 1)
+        self._agent(_UsageScriptProvider([]))       # 绑定 delegate_runner
+        result = self.tools.run([
+            {"id": "c", "name": "delegate", "arguments": {"prompt": "   "}}
+        ])[0]
+        self.assertTrue(result.is_error)
+        self.assertIn("prompt", result.content)
+
+
 # --- 11f3. MCP：接上社区的工具生态 -----------------------------------------
 
 
@@ -5304,7 +5501,7 @@ class TestPluginConflicts(unittest.TestCase):
                 {
                     "bash", "read_file", "write_file", "edit", "list_dir",
                     "glob", "grep", "todo_write",
-                    "load_tools", "load_skill", "make_plugin", "list_plugins",
+                    "load_tools", "load_skill", "delegate", "make_plugin", "list_plugins",
                 }
             ),
         )

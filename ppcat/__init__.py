@@ -38,7 +38,7 @@ from .provider import (
 from .skills import Skill, SkillRegistry, build_system_prompt
 from .tools import CancelToken, Tool, ToolRegistry, ToolResult, default_tools, truncate
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 __all__ = [
     "ASSISTANT_MESSAGE",

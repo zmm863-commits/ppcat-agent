@@ -300,6 +300,15 @@ class Agent:
         self.estimated_steps = 0
         self.reported_steps = 0
         ensure_tool_loader(self.tools)
+        # `delegate` (registered by the shell) calls back into the current
+        # agent, so a fresh Agent on a reused registry always rebinds it.
+        self.tools.delegate_runner = self._run_delegate
+        # Usage of read-only sub-agents this agent spawned. The delegate tool
+        # records the child's totals here; the loop folds them into its own
+        # counts right after the batch that contained the call.
+        self._delegated_prompt = 0
+        self._delegated_completion = 0
+        self._delegated_tool_calls = 0
 
     # -- main entry ---------------------------------------------------------
 
@@ -310,6 +319,9 @@ class Agent:
         # of that conversation before the first model call.
         self.cancel.reset()
         self._check_budget_once()
+        self._delegated_prompt = 0
+        self._delegated_completion = 0
+        self._delegated_tool_calls = 0
         command_name: str | None = None
         references: list[str] = []
         if message is not None and message.strip():
@@ -380,6 +392,10 @@ class Agent:
         if pending:
             self.on_event("resume", {"pending_calls": len(pending)})
             self._execute(pending, record=True)
+            dp, dc, dt = self._take_delegated()
+            prompt_tokens += dp
+            completion_tokens += dc
+            tool_call_count += dt
 
         for step in range(1, self.max_steps + 1):
             # Checked before the next model call, never mid-batch: a tool batch
@@ -525,6 +541,13 @@ class Agent:
             results = self._execute(records, record=True)
             for result in results:
                 self.on_event("tool_result", result.as_event_data())
+            # A delegate call in this batch may have run a child agent; fold
+            # the child's usage into this loop's totals (cost was added to
+            # self.cost_usd by the delegate runner already).
+            dp, dc, dt = self._take_delegated()
+            prompt_tokens += dp
+            completion_tokens += dc
+            tool_call_count += dt
 
             if self.cancel.is_set():
                 return self._end(
@@ -845,6 +868,23 @@ class Agent:
             # Durable: a landed result must never be re-run after a crash.
             self.log.append(TOOL_RESULT, result.as_event_data(), durable=True)
         return [r for r in results if r is not None]
+
+    def _run_delegate(self, prompt: str) -> str:
+        """Bound by Agent.__init__ onto the tool registry as delegate_runner."""
+        from .delegate import run_delegate
+
+        return run_delegate(self, prompt)
+
+    def _take_delegated(self) -> tuple[int, int, int]:
+        values = (
+            self._delegated_prompt,
+            self._delegated_completion,
+            self._delegated_tool_calls,
+        )
+        self._delegated_prompt = 0
+        self._delegated_completion = 0
+        self._delegated_tool_calls = 0
+        return values
 
     def _end(
         self,

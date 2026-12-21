@@ -123,6 +123,13 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
         p.add_argument(
+            "--no-delegate",
+            dest="delegate",
+            action="store_false",
+            default=True,
+            help="do not expose the read-only `delegate` sub-agent tool",
+        )
+        p.add_argument(
             "--mcp",
             action="append",
             default=[],
@@ -641,6 +648,15 @@ def _wire_checkpoints(args: argparse.Namespace, tools, log_path: Path) -> None:
     tools.checkpoint_dir = checkpoint_dir_for(log_path)
 
 
+def _wire_delegate(args: argparse.Namespace, tools) -> None:
+    """Expose the read-only sub-agent tool unless `--no-delegate`."""
+    if not getattr(args, "delegate", True):
+        return
+    from .delegate import register_delegate_tool
+
+    register_delegate_tool(tools)
+
+
 def _apply_mcp(args: argparse.Namespace, tools, workspace: Path) -> list:
     """Start MCP servers from --mcp and register their tools.
 
@@ -979,6 +995,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     tools = default_tools(workspace)
     _wire_checkpoints(args, tools, log_path)
+    _wire_delegate(args, tools)
     if len(skills):
         register_skill_tool(tools, skills)
     _apply_plugins(args, tools, skills, workspace)
@@ -1063,6 +1080,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return 1
     tools = default_tools(workspace)
     _wire_checkpoints(args, tools, log_path)
+    _wire_delegate(args, tools)
     if len(skills):
         register_skill_tool(tools, skills)
     _apply_plugins(args, tools, skills, workspace)
@@ -1449,6 +1467,7 @@ def cmd_device(args: argparse.Namespace) -> int:
     )
     tools = default_tools(workspace)
     _wire_checkpoints(args, tools, log_path)
+    _wire_delegate(args, tools)
     if len(skills):
         register_skill_tool(tools, skills)
 
@@ -1689,6 +1708,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         config_path=getattr(args, "config_path", None),
         mcp=list(getattr(args, "mcp", []) or []),
         checkpoint=getattr(args, "checkpoint", True),
+        delegate=getattr(args, "delegate", True),
         host=args.host,
         port=args.port,
         skills_dir=args.skills,

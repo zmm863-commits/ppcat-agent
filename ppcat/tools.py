@@ -266,6 +266,7 @@ RESERVED_CORE_NAMES = frozenset(
         "todo_write",
         "load_tools",
         "load_skill",
+        "delegate",
         "make_plugin",
         "list_plugins",
     }
