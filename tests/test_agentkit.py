@@ -6663,7 +6663,8 @@ class TestAudit5ToolPause(unittest.TestCase):
         result = registry.run([{"id": "1", "name": "slow", "arguments": {}}])[0]
         # The prompt is answered on the caller's thread, BEFORE the timeout
         # window opens, so 1.0s of tool budget is not spent waiting for a human.
-        self.assertGreaterEqual(time.monotonic() - started, 2.5)
+        # Windows 上 sleep(2.5) 可能提前几微秒返回（计时器粒度），给断言留容差。
+        self.assertGreaterEqual(time.monotonic() - started, 2.5 - 0.05)
         self.assertFalse(result.is_error, result.content)
         self.assertTrue(marker.exists())
 
