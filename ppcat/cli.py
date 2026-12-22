@@ -257,6 +257,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help='print one JSON object per event (NDJSON), ending with a {"type": "result"} object',
     )
+    run.add_argument(
+        "--plan",
+        action="store_true",
+        help=(
+            "read-only plan mode: only read/search/list tools are usable "
+            "(write_file, edit, bash, plugin and MCP tools are refused)"
+        ),
+    )
     common(run)
 
     resume = sub.add_parser("resume", help="continue a session from its log, optionally with a new instruction")
@@ -276,6 +284,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--json-stream",
         action="store_true",
         help="print one JSON object per event (NDJSON), ending with a {\"type\": \"result\"} object",
+    )
+    resume.add_argument(
+        "--plan",
+        action="store_true",
+        help=(
+            "read-only plan mode: only read/search/list tools are usable "
+            "(write_file, edit, bash, plugin and MCP tools are refused)"
+        ),
     )
     common(resume)
 
@@ -500,25 +516,40 @@ def _resolve_plugin(spec: str, workspace: Path) -> Path:
     return entry
 
 
+# Tools a `--plan` run may use. Deliberately an allow-list: anything not named
+# here is refused, including write_file/edit/bash and tools registered later by
+# plugins or MCP -- a plugin cannot opt itself into a read-only plan run.
+PLAN_ALLOWED_TOOLS = (
+    "read_file", "list_dir", "glob", "grep", "todo_write",
+    "load_tools", "load_skill", "list_plugins", "delegate",
+)
+
+
 def _apply_policy(args: argparse.Namespace, tools, settings=None) -> Policy | None:
     """Attach the approval gate to a tool registry, if any rule is configured."""
     deny = list(getattr(args, "deny_tool", []) or [])
     confirm = list(getattr(args, "confirm_tool", []) or [])
     dangerous = bool(getattr(args, "block_dangerous", False))
+    plan = bool(getattr(args, "plan", False))
     if settings is not None:
         deny += [d for d in settings.deny_tools if d not in deny]
         confirm += [c for c in settings.confirm_tools if c not in confirm]
         dangerous = dangerous or settings.block_dangerous
-    if not (deny or confirm or dangerous):
+    if not (deny or confirm or dangerous or plan):
         return None
     policy = Policy(
         deny=deny,
+        allow=PLAN_ALLOWED_TOOLS if plan else (),
         ask=confirm,
         dangerous=dangerous,
         approver=stdin_approver if confirm else None,
     )
     tools.policy = policy
-    print(f"[policy] deny={deny or '-'} ask={confirm or '-'} dangerous={dangerous}", file=sys.stderr)
+    plan_note = f" plan=allow({','.join(PLAN_ALLOWED_TOOLS)})" if plan else ""
+    print(
+        f"[policy] deny={deny or '-'} ask={confirm or '-'} dangerous={dangerous}{plan_note}",
+        file=sys.stderr,
+    )
     return policy
 
 
@@ -1024,6 +1055,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_cost=getattr(args, "max_cost", None),
         price_in=getattr(args, "price_in", None),
         price_out=getattr(args, "price_out", None),
+        plan=bool(getattr(args, "plan", False)),
     )
     started = time.monotonic()
     try:
@@ -1108,6 +1140,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         max_cost=getattr(args, "max_cost", None),
         price_in=getattr(args, "price_in", None),
         price_out=getattr(args, "price_out", None),
+        plan=bool(getattr(args, "plan", False)),
     )
     follow_up = " ".join(args.message).strip() if args.message else None
     started = time.monotonic()

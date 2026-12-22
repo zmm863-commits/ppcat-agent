@@ -10,7 +10,7 @@
 
 ## 它现在是什么
 
-内核四文件（事件/日志/循环/预算）**1,838 行**，整个包 **13,168 行**（`find ppcat -name '*.py' | xargs wc -l` 可复现），**只用 Python 标准库**，Python 3.9 起。
+内核四文件（事件/日志/循环/预算）**1,862 行**，整个包 **13,168 行**（`find ppcat -name '*.py' | xargs wc -l` 可复现），**只用 Python 标准库**，Python 3.9 起。
 
 | 已经有 | 还没有（等你来加） |
 |---|---|
@@ -31,6 +31,7 @@
 | 检查点/回退：`write_file`/`edit` 每次改前留一版，`ppcat restore` 退回会话开始前或第 K 次写入之前（`--to`），可 `--list` / `--purge` | |
 | `@文件` 引用：`@src/app.py` 或行号范围 `@src/app.py:10-20` / `:10` / `:10-`，内容附在消息后面一起给模型（邮箱里的 `@` 不误触；目录/越界/二进制/超大跳过并说明） | |
 | 只读子 agent：`delegate` 工具把「找东西 / 看代码」交给只读小循环，答案回父；子日志单独落盘、用量并入父账，失败也记账；`--delegate-persona` 换子提示、`--no-delegate` 关 | |
+| plan 只读模式：`--plan` 只给只读工具（读/搜/清单/子 agent），写入、shell、插件、MCP 全被拒；先出计划不动手 | |
 | 改完一条命令提交（`ppcat commit`） | 发布到 PyPI |
 | 设备模式：相机触发 + 会说会转头（`ppcat device`） | |
 | 接 XR-ESP32S3 视觉模块：板端识别（人脸/颜色/二维码）直接进提示词、车体能走能转（`ppcat/xr.py`） | |
@@ -43,7 +44,7 @@
 
 ---
 
-## 它的特性：十二条，每条都能验证
+## 它的特性：十三条，每条都能验证
 
 不是功能清单，是**设计上的选择**。每一条你都可以自己跑一遍确认。
 
@@ -117,6 +118,8 @@ ppcat run "..." --trust-config          # 允许上级目录的配置执行 chec
 ppcat run "..." --confirm-tool edit     # 用之前问一声（终端里是 [y/N]，浏览器里是弹窗）
 ppcat run "..." --json                  # 结束时打印一个 JSON 对象（text/stop_reason/steps/cost/log），不流式输出
 ppcat run "..." --json-stream           # 每个事件一行 NDJSON（text/tool_call/tool_result/…/result），适合管道消费
+ppcat run "..." --plan                  # 只读 plan 模式：只读/搜/清单/子 agent，写入和 shell 全被拒
+ppcat resume --last "按计划动手"          # 去掉 --plan 续跑，恢复写入
 ppcat resume --last "继续"               # 续本工作区最近一个会话（不用手抄日志路径）
 ```
 
@@ -249,6 +252,24 @@ ppcat run "..." --no-delegate                          # 关掉子 agent
 - 子任务最多 8 步、不做自动摘要；子提示默认是「只读探索：给出简洁答案并引用文件/行号」。
   `--delegate-persona TEXT` 或 `ppcat.toml` 的 `delegate_persona = "…"` 可换成你自己的（子工具集不变，仍是只读四件）。
 - `--no-delegate` 或 `ppcat.toml` 里的 `delegate = false` 可全局关掉。
+
+### 13. 先只看不动手（plan 模式）
+
+```bash
+ppcat run "这个项目要怎么改？先给个计划" --plan   # 只读探索，产出分步计划
+ppcat resume --last "按计划动手"                  # 去掉 --plan 续跑，恢复写入
+```
+
+- `--plan` 装的是**只读工具白名单**：`read_file` / `list_dir` / `glob` / `grep` / `todo_write` /
+  `load_tools` / `load_skill` / `list_plugins` / `delegate`。`write_file` / `edit` / `bash`、
+  插件工具与 MCP 工具都会得到 `BLOCKED: 工具 … 不在允许列表里`。白名单是穷举式的，所以后来
+  注册的插件/MCP 工具默认也被拒绝，不会因为漏项而放行。
+- 本次运行的日志会多一条 `origin: "engine:plan"` 的引擎提示（告诉模型"只查不改、先给分步计划"），
+  用户消息带 `plan: true`——重放时能看到模型当时确实知道这是只读运行。
+- 与你已有的 `--deny-tool` / `--confirm-tool` / `--block-dangerous` 叠加：deny 优先；`--plan`
+  只作用于 `run` / `resume`，`ppcat resume` 不带 `--plan` 就解除只读，正常动手。
+- 边界：Web 端（`ppcat web`）没有每轮的 plan 开关；MCP 的只读服务器、插件的只读工具也不在白名单里
+  （安全优先，真要用可先不开 `--plan`）。
 
 ---
 
@@ -558,7 +579,7 @@ git push origin add-my-tool
 
 ### 提交之后会怎样
 
-- **CI 会自动跑**：502 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
+- **CI 会自动跑**：512 个测试 + 协议一致性 + 三个 Python 版本。红了我这边能看到，会告诉你哪里错了。
 - 我看过之后合并。小改动通常很快。
 - **不需要签任何协议**：提交 PR 就表示你同意以 MIT 授权你的贡献。
 
@@ -615,7 +636,7 @@ ppcat/          内核（事件、日志、循环、预算）+ 壳（CLI、Web�
 protocol/       agentlog 协议 v1：规范 + 一致性套件 + 两份实现
 examples/       示例插件和技能
 docs/           插件规范、审批门、可移植性、发布流程
-tests/          502 个测试
+tests/          512 个测试
 bench/          性能基准
 ```
 

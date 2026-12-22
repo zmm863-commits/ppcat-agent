@@ -4159,6 +4159,218 @@ class TestDelegateSubagent(unittest.TestCase):
         self.assertNotIn("delegate", tools2.names())
 
 
+# --- 11f2f. plan 只读模式：先给计划，不动手 ----------------------------------
+
+
+class TestPlanMode(unittest.TestCase):
+    """`--plan`：工具策略装 allow-list，只读工具可用，写入/shell/插件/MCP 全被拒。"""
+
+    def setUp(self) -> None:
+        self.ws = _tmpdir()
+        (self.ws / "a.txt").write_text("hi\n", encoding="utf-8")
+
+    def _plan_tools(self, **overrides):
+        from types import SimpleNamespace
+        from ppcat.cli import _apply_policy
+
+        args = SimpleNamespace(plan=True, deny_tool=[], confirm_tool=[], block_dangerous=False)
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        tools = default_tools(self.ws)
+        policy = _apply_policy(args, tools)
+        return tools, policy
+
+    def _call(self, tools, name, **args):
+        return tools.run([{"id": "c1", "name": name, "arguments": args}])[0]
+
+    def test_plan_policy_allows_read_tools_and_refuses_writes_and_shell(self) -> None:
+        tools, policy = self._plan_tools()
+        self.assertIsNotNone(policy)
+        self.assertTrue(policy.active)
+        for name, args in (
+            ("read_file", {"path": "a.txt"}),
+            ("list_dir", {"path": "."}),
+            ("glob", {"pattern": "*.txt"}),
+            ("grep", {"pattern": "hi", "path": "."}),
+            ("todo_write", {"items": [{"content": "先看", "status": "in_progress"}]}),
+        ):
+            result = self._call(tools, name, **args)
+            self.assertFalse(result.is_error, f"{name}: {result.content}")
+        for name, args in (
+            ("write_file", {"path": "x.txt", "content": "new"}),
+            ("edit", {"path": "a.txt", "old_string": "hi", "new_string": "bye"}),
+            ("bash", {"command": "touch evil.txt"}),
+        ):
+            result = self._call(tools, name, **args)
+            self.assertTrue(result.is_error, name)
+            self.assertIn("BLOCKED", result.content)
+            self.assertIn("不在允许列表", result.content)
+        self.assertFalse((self.ws / "x.txt").exists())
+        self.assertFalse((self.ws / "evil.txt").exists())
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "hi\n")
+
+    def test_plan_refuses_unknown_or_plugin_tools_too(self) -> None:
+        from ppcat.tools import Tool
+
+        tools, _ = self._plan_tools()
+        tools.add(
+            Tool(
+                name="my_plugin_tool",
+                description="writes something",
+                parameters={"type": "object", "properties": {}},
+                fn=lambda: "ran",
+            )
+        )
+        result = self._call(tools, "my_plugin_tool")
+        self.assertTrue(result.is_error)
+        self.assertIn("不在允许列表", result.content)
+
+    def test_plan_still_honours_an_explicit_deny(self) -> None:
+        tools, _ = self._plan_tools(deny_tool=["read_file"])
+        result = self._call(tools, "read_file", path="a.txt")
+        self.assertTrue(result.is_error)
+        self.assertIn("deny", result.content)
+
+    def test_without_plan_and_without_rules_no_policy_is_created(self) -> None:
+        from types import SimpleNamespace
+        from ppcat.cli import _apply_policy
+
+        args = SimpleNamespace(plan=False, deny_tool=[], confirm_tool=[], block_dangerous=False)
+        tools = default_tools(self.ws)
+        self.assertIsNone(_apply_policy(args, tools))
+        self.assertIsNone(tools.policy)
+
+    def test_agent_plan_run_blocks_writes_records_plan_flag_and_guidance(self) -> None:
+        sessions = self.ws / ".ppcat" / "sessions"
+        sessions.mkdir(parents=True)
+        log = new_session(sessions / "s.jsonl", persona="p", model="t")
+        tools, _ = self._plan_tools()
+        provider = MockProvider([
+            Turn(tool_calls=[{"id": "c1", "name": "write_file", "arguments": {"path": "x.txt", "content": "new"}}]),
+            Turn(tool_calls=[{"id": "c2", "name": "bash", "arguments": {"command": "touch evil.txt"}}]),
+            Turn(text="计划：改 a.txt，然后跑测试"),
+        ])
+        agent = Agent(provider=provider, tools=tools, log=log, plan=True)
+        result = agent.run("怎么改")
+        self.assertEqual(result.stop_reason, "stop")
+        self.assertIn("计划", result.text)
+        self.assertFalse((self.ws / "x.txt").exists())
+        self.assertFalse((self.ws / "evil.txt").exists())
+
+        events = list(log.events)
+        user = [e for e in events if e.kind == USER_MESSAGE]
+        self.assertEqual(user[0].data["text"], "怎么改")
+        self.assertTrue(user[0].data.get("plan"), "user.message 记下这次是 plan 模式")
+        guidance = [e for e in events if e.kind == USER_MESSAGE and e.data.get("origin") == "engine:plan"]
+        self.assertEqual(len(guidance), 1)
+        self.assertIn("plan 模式", guidance[0].data["text"])
+        self.assertIn("只读工具", guidance[0].data["text"])
+        results = [e for e in events if e.kind == TOOL_RESULT]
+        self.assertTrue(all(e.data.get("is_error") for e in results))
+        self.assertTrue(any("不在允许列表" in e.data.get("content", "") for e in results))
+        # 模型收到的上下文里也有那条提示（日志=模型所见）
+        self.assertTrue(any("plan 模式（只读）" in (m.get("content") or "") for m in log.messages()))
+        log.close()
+
+    def test_agent_plan_only_applies_to_the_plan_run(self) -> None:
+        sessions = self.ws / ".ppcat" / "sessions"
+        sessions.mkdir(parents=True)
+        log = new_session(sessions / "s.jsonl", persona="p", model="t")
+        # 第一次：不带策略的普通 run 可以写
+        tools = default_tools(self.ws)
+        agent = Agent(
+            provider=MockProvider([
+                Turn(tool_calls=[{"id": "c1", "name": "write_file", "arguments": {"path": "ok.txt", "content": "yes"}}]),
+                Turn(text="done"),
+            ]),
+            tools=tools,
+            log=log,
+        )
+        agent.run("写")
+        self.assertTrue((self.ws / "ok.txt").exists())
+        log.close()
+
+    def test_cli_plan_flag_runs_demo_and_reports_policy(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["run", "看看", "--provider", "demo", "--workspace", str(self.ws), "--plan"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("plan=allow(", err.getvalue())
+        logs = sorted((self.ws / ".ppcat" / "sessions").glob("*.jsonl"))
+        events = [json.loads(line) for line in logs[-1].read_text(encoding="utf-8").splitlines() if line.strip()]
+        user = next(e for e in events if e["kind"] == "user.message" and not e["data"].get("origin"))
+        self.assertTrue(user["data"].get("plan"))
+        self.assertTrue(any(e["data"].get("origin") == "engine:plan" for e in events))
+
+    def test_cli_plan_blocks_a_write_then_resume_without_plan_allows_it(self) -> None:
+        from unittest import mock
+
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        blocked = MockProvider([
+            Turn(tool_calls=[{"id": "c1", "name": "write_file", "arguments": {"path": "made.txt", "content": "x"}}]),
+            Turn(text="计划：先建 made.txt"),
+        ])
+        err = io.StringIO()
+        with mock.patch("ppcat.cli._make_provider", return_value=blocked):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = main(["run", "怎么建", "--workspace", str(self.ws), "--plan"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("plan=allow(", err.getvalue())
+        self.assertFalse((self.ws / "made.txt").exists(), "plan 模式下写入被拦")
+        logs = sorted((self.ws / ".ppcat" / "sessions").glob("*.jsonl"))
+        self.assertEqual(len(logs), 1)
+        events = [json.loads(line) for line in logs[-1].read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(e["kind"] == "tool.result" and e["data"].get("is_error") for e in events))
+
+        allowed = MockProvider([
+            Turn(tool_calls=[{"id": "c2", "name": "write_file", "arguments": {"path": "made.txt", "content": "x"}}]),
+            Turn(text="done"),
+        ])
+        err = io.StringIO()
+        with mock.patch("ppcat.cli._make_provider", return_value=allowed):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = main(["resume", str(logs[-1]), "按计划动手", "--workspace", str(self.ws)])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertTrue((self.ws / "made.txt").exists(), "resume 不带 --plan 即恢复写入")
+        self.assertNotIn("plan=allow(", err.getvalue())
+
+    def test_cli_resume_plan_marks_the_new_user_message(self) -> None:
+        from ppcat.cli import main
+
+        import contextlib
+        import io
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["run", "看看", "--provider", "demo", "--workspace", str(self.ws)]), 0)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = main(["resume", "--last", "再规划", "--provider", "demo", "--workspace", str(self.ws), "--plan"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("plan=allow(", err.getvalue())
+        logs = sorted((self.ws / ".ppcat" / "sessions").glob("*.jsonl"))
+        events = [json.loads(line) for line in logs[-1].read_text(encoding="utf-8").splitlines() if line.strip()]
+        flagged = [e for e in events if e["kind"] == "user.message" and e["data"].get("plan")]
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0]["data"]["text"], "再规划")
+
+    def test_plan_flag_is_only_on_run_and_resume(self) -> None:
+        from ppcat.cli import build_parser
+
+        parser = build_parser()
+        self.assertTrue(parser.parse_args(["run", "hi", "--plan"]).plan)
+        self.assertTrue(parser.parse_args(["resume", "--plan", "--last"]).plan)
+        self.assertFalse(parser.parse_args(["web"]).__dict__.get("plan", False))
+
+
 # --- 11f3. MCP：接上社区的工具生态 -----------------------------------------
 
 

@@ -245,6 +245,18 @@ def new_session(
     return log
 
 
+# One durable note per plan-mode run: the policy allow-list is what stops a
+# write; this tells the model up front instead of letting it burn a step on a
+# call that will come back BLOCKED.
+PLAN_GUIDANCE = (
+    "[引擎提示 · plan 模式（只读）] 本次运行只允许只读工具：read_file / list_dir / glob / "
+    "grep / todo_write，以及 load_tools / load_skill / list_plugins / delegate。"
+    "write_file / edit / bash、插件工具与 MCP 工具都会被拒绝。\n"
+    "先用只读工具把需要的事实查清楚，然后输出一份可执行的分步计划：每一步写清改哪个文件、"
+    "做什么改动、怎么验证。不要声称已经修改或执行过任何东西；用户确认后会切回普通模式执行。"
+)
+
+
 class Agent:
     def __init__(
         self,
@@ -263,6 +275,7 @@ class Agent:
         max_cost: float | None = None,
         price_in: float | None = None,
         price_out: float | None = None,
+        plan: bool = False,
     ):
         self.provider = provider
         self.tools = tools
@@ -300,6 +313,9 @@ class Agent:
         # unknown is worse than no number: it looks authoritative.
         self.estimated_steps = 0
         self.reported_steps = 0
+        # Plan mode: the shell installed a read-only allow-list on the policy
+        # and the loop adds one engine note so the model knows why writes fail.
+        self.plan = bool(plan)
         ensure_tool_loader(self.tools)
         # `delegate` (registered by the shell) calls back into the current
         # agent, so a fresh Agent on a reused registry always rebinds it.
@@ -350,7 +366,15 @@ class Agent:
                 data["command"] = command_name
             if references:
                 data["references"] = references
+            if self.plan:
+                data["plan"] = True
             self.log.append(USER_MESSAGE, data, durable=True)
+        if self.plan:
+            # Durable so replay shows the model was told it is read-only, and
+            # the log carries the same note the request did.
+            self.log.append(
+                USER_MESSAGE, {"text": PLAN_GUIDANCE, "origin": "engine:plan"}, durable=True
+            )
 
         prompt_tokens = 0
         completion_tokens = 0

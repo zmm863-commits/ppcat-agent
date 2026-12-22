@@ -87,6 +87,15 @@ provider/cancel/剩余 max_cost/同价格，完成后的 token、工具调用数
 [docs/开发周期-0.16.0-20261221.md](docs/开发周期-0.16.0-20261221.md)。
 仍未做：子 agent 不能写/跑 bash/用插件、工具集不可配、子步数固定 8、子无独立模型/价格、子事件不进日志。
 
+## 2.54 0.17.0（2026-12-22）plan 只读模式
+
+`ppcat run --plan` / `resume --plan`：只读工具白名单（read_file/list_dir/glob/grep/todo_write/
+load_tools/load_skill/list_plugins/delegate）；write_file/edit/bash、插件与 MCP 工具一律被 Policy
+allow-list 拦（`BLOCKED: 不在允许列表`）；用户消息记 `plan: true`，并追加一条 `origin: engine:plan`
+的持久引擎提示；`resume` 不带 `--plan` 即解除、恢复写入。记录见
+[docs/开发周期-0.17.0-20261222.md](docs/开发周期-0.17.0-20261222.md)。
+边界：Web 端无每轮开关、MCP 只读工具不在白名单、无计划确认交互/计划文件。
+
 ## 2.5 外部审计留下的问题
 
 四轮外部审计都已核实并处理，记录见 [docs/audit-2026-11-30.md](docs/audit-2026-11-30.md)
